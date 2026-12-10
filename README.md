@@ -99,6 +99,10 @@ Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden de
 
 Ausweisnummer und Passwort liegen im Speicher der Integration in Home Assistant und damit auch in Backups. Backups deshalb verschlüsselt lassen. Die Integration verwendet eine eigene HTTP-Sitzung mit eigenem Cookie-Speicher.
 
+## Icon
+
+Das Icon liegt in `custom_components/stadtbibliothek_osnabrueck/brand/` (hell, dunkel, jeweils in 256 und 512 px) und wird ab Home Assistant 2026.3 direkt angezeigt. Erzeugt mit `python tools/draw_icon.py <zielordner>` (braucht `cairocffi`).
+
 ## Entwicklung
 
 ```bash
