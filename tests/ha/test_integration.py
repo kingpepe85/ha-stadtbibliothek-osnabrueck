@@ -97,5 +97,20 @@ async def test_entities_and_renew(hass: HomeAssistant, portal) -> None:
     await hass.async_block_till_done()
     # Second run: nothing due any more, nothing posted.
     assert len(portal.renew_posts) == 1
+    # Flow check, setup and both runs: one login for the flow, one for the entry.
+    assert portal.login_posts == 2
+    assert hass.states.get("sensor.stadtbibliothek_osnabruck_loans").state == "3"
 
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_entities_keep_last_data_on_error(hass: HomeAssistant, portal) -> None:
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data
+    portal.sessions.clear()          # session expired ...
+    portal.max_logins = portal.login_posts  # ... and the portal refuses new logins
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert coordinator.last_update_success is False
+    state = hass.states.get("sensor.stadtbibliothek_osnabruck_loans")
+    assert state.state == "3"

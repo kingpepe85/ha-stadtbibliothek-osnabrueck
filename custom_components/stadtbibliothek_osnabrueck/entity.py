@@ -26,3 +26,12 @@ class LibraryEntity(CoordinatorEntity[LibraryCoordinator]):
             entry_type=DeviceEntryType.SERVICE,
             configuration_url=f"{DEFAULT_BASE_URL}/protected/my-account/overview",
         )
+
+    @property
+    def available(self) -> bool:
+        """Keep showing the last known loans when a refresh fails.
+
+        Due dates change only when someone renews, so hours-old data is still
+        right, and automations that read these entities keep working.
+        """
+        return self.coordinator.data is not None

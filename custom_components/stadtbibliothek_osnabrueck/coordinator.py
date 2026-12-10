@@ -15,12 +15,15 @@ from .api import (
     LibraryAuthError,
     LibraryClient,
     LibraryError,
+    LibraryRateLimitError,
     Loan,
     RenewResult,
 )
 from .const import CONF_LEAD_DAYS, DEFAULT_LEAD_DAYS, DOMAIN, EVENT_RENEWED, UPDATE_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
+
+RETRY_AFTER_ERROR = 30 * 60
 
 type LibraryConfigEntry = ConfigEntry[LibraryCoordinator]
 
@@ -58,8 +61,10 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
             loans = await self.client.async_get_loans()
         except LibraryAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
+        except LibraryRateLimitError as err:
+            raise UpdateFailed(str(err), retry_after=err.retry_after) from err
         except LibraryError as err:
-            raise UpdateFailed(str(err)) from err
+            raise UpdateFailed(str(err), retry_after=RETRY_AFTER_ERROR) from err
         return LibraryData(loans=loans)
 
     async def async_renew_due(self, lead_days: int | None = None) -> RenewResult:
@@ -76,5 +81,9 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
             EVENT_RENEWED,
             {"config_entry_id": self.config_entry.entry_id, **result.as_dict()},
         )
-        await self.async_request_refresh()
+        # The run already read the loans; reuse them instead of another login.
+        if result.loans:
+            self.async_set_updated_data(LibraryData(loans=result.loans))
+        else:
+            self.async_update_listeners()
         return result

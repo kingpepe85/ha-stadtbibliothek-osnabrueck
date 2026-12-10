@@ -155,3 +155,30 @@ async def test_nothing_due_sends_nothing():
         await server.close()
     assert result.nothing_due
     assert state.renew_posts == []
+
+
+async def test_session_is_reused():
+    state = PortalState(sample_loans())
+    server, session, client = await _client(state)
+    try:
+        await client.async_get_loans()
+        await client.async_get_loans()
+        result = await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+    assert state.login_posts == 1
+    assert len(result.loans) == 7
+    assert "loans" not in result.as_dict()
+
+
+async def test_rate_limit():
+    state = PortalState(sample_loans(), max_logins=0)
+    server, session, client = await _client(state)
+    try:
+        with pytest.raises(api.LibraryRateLimitError) as info:
+            await client.async_get_loans()
+    finally:
+        await session.close()
+        await server.close()
+    assert info.value.retry_after == 600

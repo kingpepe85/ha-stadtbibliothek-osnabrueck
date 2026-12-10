@@ -28,6 +28,8 @@ class PortalState:
     version: int = 0
     renew_posts: list[list[tuple[str, str]]] = field(default_factory=list)
     hide_pager_total: bool = False
+    login_posts: int = 0
+    max_logins: int | None = None  # more login POSTs than this get HTTP 429
 
 
 HEADER_IN = '<header><a href="/logout">Abmelden</a></header>'
@@ -112,6 +114,9 @@ def make_app(state: PortalState) -> web.Application:
         return resp
 
     async def start_post(request: web.Request) -> web.Response:
+        state.login_posts += 1
+        if state.max_logins is not None and state.login_posts > state.max_logins:
+            raise web.HTTPTooManyRequests(headers={"Retry-After": "600"})
         data = await request.post()
         sid = request.cookies.get("JSESSIONID")
         if (data.get("openTextUsernameContainer:openTextUsername") == CARD

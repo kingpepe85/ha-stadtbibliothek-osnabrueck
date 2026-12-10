@@ -39,6 +39,7 @@ _RENEWED_COUNT_RE = re.compile(r"Folgende\s*\((\d+)\)\s*Medien wurden verlänger
 _ALL_RENEWED_RE = re.compile(r"Alle\s*\((\d+)\)\s*Medien wurden verlängert")
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=45)
+DEFAULT_RETRY_AFTER = 15 * 60
 HEADERS = {
     "User-Agent": "HomeAssistant-StadtbibliothekOsnabrueck/0.1",
     "Accept-Language": "de-DE,de;q=0.9",
@@ -55,6 +56,14 @@ class LibraryAuthError(LibraryError):
 
 class LibraryConnectionError(LibraryError):
     """The portal could not be reached."""
+
+
+class LibraryRateLimitError(LibraryConnectionError):
+    """The portal answered 429 (too many requests)."""
+
+    def __init__(self, message: str, retry_after: float) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class LibraryParseError(LibraryError):
@@ -93,6 +102,8 @@ class RenewResult:
     failed: list[dict[str, Any]] = field(default_factory=list)
     not_renewable: list[dict[str, Any]] = field(default_factory=list)
     portal_message: str | None = None
+    # The loans as read after the run, so callers need no extra login.
+    loans: list[Loan] = field(default_factory=list, repr=False)
 
     @property
     def nothing_due(self) -> bool:
@@ -100,6 +111,7 @@ class RenewResult:
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("loans", None)
         data["nothing_due"] = self.nothing_due
         return data
 
@@ -335,6 +347,10 @@ class LibraryClient:
                 allow_redirects=True,
                 **kwargs,
             ) as response:
+                if response.status == 429:
+                    retry = response.headers.get("Retry-After", "")
+                    retry_after = float(retry) if retry.isdigit() else DEFAULT_RETRY_AFTER
+                    raise LibraryRateLimitError(f"HTTP 429 von {url}", retry_after)
                 if response.status >= 500:
                     raise LibraryConnectionError(f"HTTP {response.status} von {url}")
                 if response.status >= 400:
@@ -382,6 +398,17 @@ class LibraryClient:
             raise LibraryAuthError("Anmeldung fehlgeschlagen")
         return overview
 
+    async def _overview(self) -> str:
+        """Overview HTML, logging in only when the session has expired.
+
+        The portal rate-limits logins (HTTP 429), so an existing session
+        is reused whenever it is still valid.
+        """
+        html, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
+        if is_logged_in(html):
+            return html
+        return await self._login()
+
     async def async_validate(self) -> None:
         """Check the credentials."""
         async with self._lock:
@@ -389,15 +416,15 @@ class LibraryClient:
 
     async def async_get_loans(self) -> list[Loan]:
         async with self._lock:
-            overview = await self._login()
-            return parse_loans(overview)
+            return parse_loans(await self._overview())
 
     async def async_renew_due(self, today: date, lead_days: int) -> RenewResult:
         """Renew everything overdue or due within lead_days, then verify."""
         async with self._lock:
             result = RenewResult(checked_at=today.isoformat(), lead_days=lead_days)
-            overview = await self._login()
+            overview = await self._overview()
             loans = parse_loans(overview)
+            result.loans = loans
             due = select_due(loans, today, lead_days)
 
             to_renew = [loan for loan in due if loan.renewable and loan.checkbox_value]
@@ -437,7 +464,9 @@ class LibraryClient:
 
             # Verify against a fresh overview.
             after, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
-            after_by_id = {loan.record_id: loan for loan in parse_loans(after)}
+            after_loans = parse_loans(after)
+            result.loans = after_loans
+            after_by_id = {loan.record_id: loan for loan in after_loans}
             for loan in to_renew:
                 new = after_by_id.get(loan.record_id)
                 entry = loan.as_dict()

@@ -9,5 +9,5 @@
   "issue_tracker": "https://github.com/kingpepe85/ha-stadtbibliothek-osnabrueck/issues",
   "loggers": ["custom_components.stadtbibliothek_osnabrueck"],
   "requirements": ["beautifulsoup4>=4.12"],
-  "version": "0.1.0"
+  "version": "0.1.1"
 }
