@@ -1,0 +1,15 @@
+renew_due:
+  fields:
+    config_entry_id:
+      required: false
+      selector:
+        config_entry:
+          integration: stadtbibliothek_osnabrueck
+    lead_days:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 14
+          step: 1
+          mode: box

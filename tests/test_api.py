@@ -1,0 +1,157 @@
+"""Tests for the portal client (no Home Assistant needed)."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from datetime import date, timedelta
+from pathlib import Path
+
+import aiohttp
+import pytest
+from aiohttp.test_utils import TestServer
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).parent))
+
+# Load api.py directly so the tests do not import Home Assistant.
+_spec = importlib.util.spec_from_file_location(
+    "library_api", ROOT / "custom_components/stadtbibliothek_osnabrueck/api.py"
+)
+api = importlib.util.module_from_spec(_spec)
+sys.modules["library_api"] = api
+_spec.loader.exec_module(api)
+
+from fake_portal import CARD, PASSWORD, FakeLoan, PortalState, make_app, overview_html  # noqa: E402
+
+TODAY = date.today()
+
+
+def d(days: int) -> date:
+    return TODAY + timedelta(days=days)
+
+
+def sample_loans() -> list[FakeLoan]:
+    return [
+        FakeLoan("id-hugo", "Hugo, der Fisch", d(11), 2),
+        FakeLoan("id-abc", "A bis Z", d(2), 4),
+        FakeLoan("id-schnee", "Der Schneemann", d(2), 1),
+        FakeLoan("id-ueber", "Überfälliges Buch", d(-1), 3),
+        FakeLoan("id-reise", "Reiselieder", d(1), 0),
+        FakeLoan("id-vorm", "Vorgemerkt", d(3), 2, reserved=True),
+        FakeLoan("id-spaet", "Mama Muh", d(4), 2),
+    ]
+
+
+# -- pure parsing ------------------------------------------------------------
+
+def test_parse_date():
+    assert api.parse_date("12.12.26") == date(2026, 12, 12)
+    assert api.parse_date("x 03.01.2027 y") == date(2027, 1, 3)
+    assert api.parse_date("kein Datum") is None
+
+
+def test_parse_loans_fields():
+    loans = api.parse_loans(overview_html(PortalState(sample_loans())))
+    assert len(loans) == 7
+    by_id = {loan.record_id: loan for loan in loans}
+    assert by_id["id-hugo"].title == "Hugo, der Fisch"
+    assert by_id["id-hugo"].renewals_left == 2
+    assert by_id["id-hugo"].checkbox_value == "check0"
+    assert by_id["id-reise"].renewable is False
+    assert by_id["id-ueber"].overdue is True
+    assert by_id["id-abc"].due_date == d(2)
+
+
+def test_parse_loans_refuses_partial_page():
+    state = PortalState(sample_loans(), hide_pager_total=True)
+    with pytest.raises(api.LibraryParseError):
+        api.parse_loans(overview_html(state))
+
+
+def test_no_loans_table_means_no_loans():
+    assert api.parse_loans("<html><body><a>Abmelden</a></body></html>") == []
+
+
+def test_select_due_includes_boundary_and_overdue():
+    loans = api.parse_loans(overview_html(PortalState(sample_loans())))
+    due = {loan.record_id for loan in api.select_due(loans, TODAY, 3)}
+    assert due == {"id-abc", "id-schnee", "id-ueber", "id-reise", "id-vorm"}
+
+
+def test_renew_message():
+    assert api.parse_renew_message("<p>Folgende (11) Medien wurden verlängert.</p>")[0] == 11
+    assert api.parse_renew_message("<p>Alle (3) Medien wurden verlängert</p>")[0] == 3
+    assert api.parse_renew_message("<p>nichts</p>") == (None, None)
+
+
+# -- full flow against the fake portal ---------------------------------------
+
+async def _client(state: PortalState, password: str = PASSWORD):
+    server = TestServer(make_app(state))
+    await server.start_server()
+    session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
+    client = api.LibraryClient(session, CARD, password, base_url=str(server.make_url("")))
+    return server, session, client
+
+
+async def test_login_and_read():
+    state = PortalState(sample_loans())
+    server, session, client = await _client(state)
+    try:
+        loans = await client.async_get_loans()
+        assert len(loans) == 7
+    finally:
+        await session.close()
+        await server.close()
+
+
+async def test_wrong_password():
+    state = PortalState(sample_loans())
+    server, session, client = await _client(state, password="falsch")
+    try:
+        with pytest.raises(api.LibraryAuthError):
+            await client.async_validate()
+    finally:
+        await session.close()
+        await server.close()
+
+
+async def test_renew_due():
+    state = PortalState(sample_loans())
+    server, session, client = await _client(state)
+    try:
+        result = await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+
+    # Exactly the due + renewable rows were sent, plus the submit button.
+    post = state.renew_posts[0]
+    sent = sorted(v for k, v in post if k == "loansCheckboxGroup")
+    assert sent == ["check1", "check2", "check3", "check5"]
+    assert ("renewLoansSubmit", "Entleihungen verlängern") in post
+    assert not any(k == "loansCheckboxGroup:selectAll" for k, _ in post)
+    assert ("loansSortBySelect", "RENEWAL") in post
+
+    renewed = {item["record_id"]: item for item in result.renewed}
+    assert set(renewed) == {"id-abc", "id-schnee", "id-ueber"}
+    assert renewed["id-schnee"]["last_renewal_used"] is True
+    assert renewed["id-abc"]["last_renewal_used"] is False
+    assert [item["record_id"] for item in result.failed] == ["id-vorm"]
+    assert [item["record_id"] for item in result.not_renewable] == ["id-reise"]
+    assert result.portal_message.startswith("Folgende (3)")
+    # Mama Muh (due in 4 days) and Hugo stay untouched.
+    assert state.loans[6].due == d(4) and state.loans[0].due == d(11)
+
+
+async def test_nothing_due_sends_nothing():
+    state = PortalState([FakeLoan("id-x", "Später", d(10), 2)])
+    server, session, client = await _client(state)
+    try:
+        result = await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+    assert result.nothing_due
+    assert state.renew_posts == []

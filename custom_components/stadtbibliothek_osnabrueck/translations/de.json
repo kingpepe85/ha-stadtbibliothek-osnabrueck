@@ -1,0 +1,90 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Stadtbibliothek Osnabrück",
+        "description": "Melde dich mit deinem Bibliotheksausweis an.",
+        "data": {
+          "card_number": "Ausweisnummer",
+          "password": "Passwort"
+        },
+        "data_description": {
+          "card_number": "7-stellige Nummer des Bibliotheksausweises (ohne A60)",
+          "password": "Passwort für das Bibliothekskonto (laut Portal das Geburtsdatum mit Punkten)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Erneut anmelden",
+        "description": "Die Anmeldung für Ausweis {card_number} ist fehlgeschlagen. Bitte gib das Passwort erneut ein.",
+        "data": {
+          "password": "Passwort"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Ausweisnummer oder Passwort falsch.",
+      "cannot_connect": "Das Bibliotheksportal ist nicht erreichbar.",
+      "unknown": "Das Portal hat unerwartet geantwortet."
+    },
+    "abort": {
+      "already_configured": "Dieser Ausweis ist bereits eingerichtet.",
+      "reauth_successful": "Erneute Anmeldung erfolgreich."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Optionen",
+        "data": {
+          "lead_days": "Vorlauf in Tagen"
+        },
+        "data_description": {
+          "lead_days": "Medien gelten als fällig, wenn sie überfällig sind oder innerhalb dieser Anzahl Tage (ab heute) zurückgegeben werden müssen."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "next_due": {
+        "name": "Nächste Rückgabe"
+      },
+      "loans": {
+        "name": "Entleihungen"
+      },
+      "due": {
+        "name": "Fällige Medien"
+      },
+      "not_renewable": {
+        "name": "Nicht verlängerbar"
+      },
+      "last_renew": {
+        "name": "Letzte Verlängerung"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Aktualisieren"
+      },
+      "renew_due": {
+        "name": "Fällige verlängern"
+      }
+    }
+  },
+  "services": {
+    "renew_due": {
+      "name": "Fällige Medien verlängern",
+      "description": "Verlängert alle überfälligen oder bald fälligen Medien und prüft das Ergebnis.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Konto",
+          "description": "Nur dieses Bibliothekskonto. Leer lassen für alle."
+        },
+        "lead_days": {
+          "name": "Vorlauf in Tagen",
+          "description": "Überschreibt den Vorlauf aus den Optionen."
+        }
+      }
+    }
+  }
+}

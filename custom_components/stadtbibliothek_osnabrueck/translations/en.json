@@ -1,0 +1,90 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Stadtbibliothek Osnabrück",
+        "description": "Sign in with your library card.",
+        "data": {
+          "card_number": "Card number",
+          "password": "Password"
+        },
+        "data_description": {
+          "card_number": "7-digit library card number (without A60)",
+          "password": "Password of the library account (the portal uses the birth date with dots)"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in again",
+        "description": "Signing in with card {card_number} failed. Please enter the password again.",
+        "data": {
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Wrong card number or password.",
+      "cannot_connect": "The library portal cannot be reached.",
+      "unknown": "The portal returned an unexpected page."
+    },
+    "abort": {
+      "already_configured": "This card is already set up.",
+      "reauth_successful": "Signed in again."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Options",
+        "data": {
+          "lead_days": "Lead time in days"
+        },
+        "data_description": {
+          "lead_days": "Items count as due when overdue or due within this many days (today included)."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "next_due": {
+        "name": "Next due date"
+      },
+      "loans": {
+        "name": "Loans"
+      },
+      "due": {
+        "name": "Due items"
+      },
+      "not_renewable": {
+        "name": "Not renewable"
+      },
+      "last_renew": {
+        "name": "Last renewal"
+      }
+    },
+    "button": {
+      "refresh": {
+        "name": "Refresh"
+      },
+      "renew_due": {
+        "name": "Renew due items"
+      }
+    }
+  },
+  "services": {
+    "renew_due": {
+      "name": "Renew due items",
+      "description": "Renews all overdue or soon due items and checks the result.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Account",
+          "description": "Only this library account. Leave empty for all."
+        },
+        "lead_days": {
+          "name": "Lead time in days",
+          "description": "Overrides the lead time from the options."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,57 @@
+# Täglich fällige Medien verlängern und Bescheid geben.
+# Im Automations-Editor über "In YAML bearbeiten" einfügen.
+# Anpassen: notify.mobile_app_DEIN_HANDY und todo.DEINE_LISTE.
+alias: Bibliothek – fällige Medien verlängern
+description: >-
+  Verlängert jeden Morgen alle überfälligen oder in den nächsten Tagen fälligen
+  Medien (Vorlauf aus den Optionen der Integration) und meldet das Ergebnis.
+mode: single
+triggers:
+  - trigger: time
+    at: "07:12:00"
+actions:
+  - action: stadtbibliothek_osnabrueck.renew_due
+    response_variable: result
+    continue_on_error: true
+  - if:
+      - condition: template
+        value_template: "{{ result is not defined }}"
+    then:
+      - action: notify.mobile_app_DEIN_HANDY
+        data:
+          title: Bibliothek
+          message: Verlängern ist fehlgeschlagen. Bitte im Portal nachsehen.
+      - stop: Verlängern fehlgeschlagen
+        error: true
+  - if:
+      - condition: template
+        value_template: "{{ result.renewed | count > 0 }}"
+    then:
+      - action: notify.mobile_app_DEIN_HANDY
+        data:
+          title: Bibliothek
+          message: >-
+            {{ result.renewed | count }} Medien verlängert bis
+            {{ result.renewed | map(attribute='due_date') | unique | map('as_datetime') | map('as_timestamp') | map('timestamp_custom', '%d.%m.%Y') | join(', ') }}.
+            {% set last = result.renewed | selectattr('last_renewal_used') | map(attribute='title') | list %}
+            {% if last %}Letzte Verlängerung verbraucht: {{ last | join(', ') }}.{% endif %}
+  - if:
+      - condition: template
+        value_template: "{{ (result.failed | count) + (result.not_renewable | count) > 0 }}"
+    then:
+      - action: notify.mobile_app_DEIN_HANDY
+        data:
+          title: Bibliothek – bitte zurückbringen
+          message: >-
+            {% for item in result.failed + result.not_renewable %}
+            {{ item.title }} (fällig {{ as_timestamp(as_datetime(item.due_date)) | timestamp_custom('%d.%m.') }})
+            {% endfor %}
+      - repeat:
+          for_each: "{{ result.failed + result.not_renewable }}"
+          sequence:
+            - action: todo.add_item
+              target:
+                entity_id: todo.DEINE_LISTE
+              data:
+                item: "Zurückbringen: {{ repeat.item.title }}"
+                due_date: "{{ repeat.item.due_date }}"

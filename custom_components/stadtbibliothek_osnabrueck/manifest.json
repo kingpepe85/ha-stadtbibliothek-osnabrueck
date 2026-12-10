@@ -1,0 +1,13 @@
+{
+  "domain": "stadtbibliothek_osnabrueck",
+  "name": "Stadtbibliothek Osnabrück",
+  "codeowners": ["@kingpepe85"],
+  "config_flow": true,
+  "documentation": "https://github.com/kingpepe85/ha-stadtbibliothek-osnabrueck",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/kingpepe85/ha-stadtbibliothek-osnabrueck/issues",
+  "loggers": ["custom_components.stadtbibliothek_osnabrueck"],
+  "requirements": ["beautifulsoup4>=4.12"],
+  "version": "0.1.0"
+}

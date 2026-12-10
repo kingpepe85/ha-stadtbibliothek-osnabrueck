@@ -1,0 +1,18 @@
+{
+  "entity": {
+    "sensor": {
+      "next_due": { "default": "mdi:calendar-clock" },
+      "loans": { "default": "mdi:bookshelf" },
+      "due": { "default": "mdi:book-clock" },
+      "not_renewable": { "default": "mdi:book-cancel" },
+      "last_renew": { "default": "mdi:book-refresh" }
+    },
+    "button": {
+      "refresh": { "default": "mdi:refresh" },
+      "renew_due": { "default": "mdi:book-refresh" }
+    }
+  },
+  "services": {
+    "renew_due": { "service": "mdi:book-refresh" }
+  }
+}
