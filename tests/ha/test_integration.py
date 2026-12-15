@@ -50,6 +50,9 @@ async def portal(socket_enabled):
     with (
         patch("custom_components.stadtbibliothek_osnabrueck.api.DEFAULT_BASE_URL", base),
         patch("custom_components.stadtbibliothek_osnabrueck.api.LibraryClient.retry_delays", ()),
+        patch("custom_components.stadtbibliothek_osnabrueck.api.LibraryClient.pause_page", (0, 0)),
+        patch("custom_components.stadtbibliothek_osnabrueck.api.LibraryClient.pause_login", (0, 0)),
+        patch("custom_components.stadtbibliothek_osnabrueck.api.LibraryClient.pause_renew", (0, 0)),
     ):
         yield state
     await server.close()

@@ -92,6 +92,7 @@ async def _client(state: PortalState, password: str = PASSWORD):
     await server.start_server()
     session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
     client = api.LibraryClient(session, CARD, password, base_url=str(server.make_url("")))
+    client.pause_page = client.pause_login = client.pause_renew = (0, 0)
     return server, session, client
 
 
@@ -213,3 +214,26 @@ async def test_gives_up_after_retries():
         await server.close()
     assert state.login_posts == 3
     assert state.renew_posts == []
+
+
+async def test_pauses_between_requests(monkeypatch):
+    waits = []
+
+    async def fake_sleep(seconds):
+        waits.append(seconds)
+
+    state = PortalState(sample_loans())
+    server, session, client = await _client(state)
+    client.pause_page, client.pause_login, client.pause_renew = (2, 4), (5, 10), (3, 6)
+    monkeypatch.setattr(api.asyncio, "sleep", fake_sleep)
+    try:
+        await client.async_renew_due(TODAY, 3)
+    finally:
+        monkeypatch.undo()
+        await session.close()
+        await server.close()
+    # before login, before sending the login form, after login, before renew, before verify
+    assert len(waits) == 5
+    assert 5 <= waits[1] <= 10
+    assert 3 <= waits[3] <= 6
+    assert all(w >= 2 for w in waits)

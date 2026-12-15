@@ -45,7 +45,7 @@ Die Anmeldung wird beim Speichern geprüft. Den Vorlauf in Tagen stellst du dana
 | Aktualisieren (Button) | Liest die Entleihungen sofort neu |
 | Fällige verlängern (Button) | Verlängert alle fälligen Medien |
 
-Die Daten werden alle 4 Stunden abgerufen. Die Listen-Attribute werden nicht im Recorder gespeichert.
+Die Daten werden alle 12 Stunden abgerufen. Die Listen-Attribute werden nicht im Recorder gespeichert.
 
 ## Aktion `stadtbibliothek_osnabrueck.renew_due`
 
@@ -87,7 +87,9 @@ Das Portal ist eine Liferay-Seite mit Apache-Wicket-Formularen. Die Integration:
 3. hakt im Verlängern-Formular genau die Checkboxen der fälligen Zeilen an und schickt es mit dem Button „Entleihungen verlängern“ ab
 4. lädt die Übersicht neu und vergleicht die Rückgabedaten
 
-Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden deshalb direkt vor jedem Absenden frisch aus der Seite gelesen. Jeder Abruf beginnt mit einer neuen Anmeldung.
+Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden deshalb direkt vor jedem Absenden frisch aus der Seite gelesen. Eine bestehende Sitzung wird weiterverwendet, angemeldet wird nur, wenn sie abgelaufen ist.
+
+Zwischen den Seitenaufrufen macht die Integration Pausen wie ein Mensch: 2 bis 4 Sekunden zwischen Seiten, 5 bis 10 Sekunden vor dem Absenden des Logins und 3 bis 6 Sekunden vor dem Verlängern. Kurze Aussetzer des Portals (429, 5xx) beim Lesen und Login werden bis zu dreimal wiederholt; die Verlängerung selbst wird nie wiederholt.
 
 ## Grenzen
 

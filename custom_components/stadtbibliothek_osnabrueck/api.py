@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import re
 from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
@@ -341,6 +342,18 @@ class LibraryClient:
     retry_delays: tuple[float, ...] = (20, 60, 120)
     max_retry_wait: float = 180
 
+    # Pauses in seconds (min, max), so the portal sees the pace of a person
+    # clicking through it, not a burst of requests. A login form that is
+    # sent a split second after the page loaded looks like a bot.
+    pause_page: tuple[float, float] = (2, 4)
+    pause_login: tuple[float, float] = (5, 10)
+    pause_renew: tuple[float, float] = (3, 6)
+
+    async def _pause(self, bounds: tuple[float, float]) -> None:
+        low, high = bounds
+        if high > 0:
+            await asyncio.sleep(random.uniform(low, high))
+
     async def _with_retry(self, func, *args):
         attempt = 0
         while True:
@@ -414,8 +427,10 @@ class LibraryClient:
             },
         )
         action = urljoin(url, form.get("action") or url)
+        await self._pause(self.pause_login)
         await self._request("POST", action, data=data)
 
+        await self._pause(self.pause_page)
         overview, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
         if not is_logged_in(overview):
             raise LibraryAuthError("Anmeldung fehlgeschlagen")
@@ -430,6 +445,7 @@ class LibraryClient:
         html, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
         if is_logged_in(html):
             return html
+        await self._pause(self.pause_page)
         return await self._login()
 
     async def async_validate(self) -> None:
@@ -482,10 +498,12 @@ class LibraryClient:
                 submitter=RENEW_SUBMIT_NAME,
             )
             action = urljoin(self._base_url + OVERVIEW_PATH, form.get("action") or "")
+            await self._pause(self.pause_renew)
             response_html, _ = await self._request("POST", action, data=data)
             _, result.portal_message = parse_renew_message(response_html)
 
             # Verify against a fresh overview.
+            await self._pause(self.pause_page)
             after, _ = await self._with_retry(self._request, "GET", self._base_url + OVERVIEW_PATH)
             after_loans = parse_loans(after)
             result.loans = after_loans
