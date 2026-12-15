@@ -175,6 +175,7 @@ async def test_session_is_reused():
 async def test_rate_limit():
     state = PortalState(sample_loans(), max_logins=0)
     server, session, client = await _client(state)
+    client.retry_delays = ()
     try:
         with pytest.raises(api.LibraryRateLimitError) as info:
             await client.async_get_loans()
@@ -182,3 +183,33 @@ async def test_rate_limit():
         await session.close()
         await server.close()
     assert info.value.retry_after == 600
+
+
+async def test_transient_429_is_retried():
+    state = PortalState(sample_loans(), flaky_logins=2)
+    server, session, client = await _client(state)
+    client.retry_delays = (0, 0, 0)
+    client.max_retry_wait = 0
+    try:
+        result = await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+    assert state.login_posts == 3
+    assert {item["record_id"] for item in result.renewed} == {"id-abc", "id-schnee", "id-ueber"}
+    assert len(state.renew_posts) == 1
+
+
+async def test_gives_up_after_retries():
+    state = PortalState(sample_loans(), flaky_logins=10)
+    server, session, client = await _client(state)
+    client.retry_delays = (0, 0)
+    client.max_retry_wait = 0
+    try:
+        with pytest.raises(api.LibraryRateLimitError):
+            await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+    assert state.login_posts == 3
+    assert state.renew_posts == []

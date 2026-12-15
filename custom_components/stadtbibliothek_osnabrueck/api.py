@@ -335,6 +335,29 @@ class LibraryClient:
         self._base_url = (base_url or DEFAULT_BASE_URL).rstrip("/")
         self._lock = asyncio.Lock()
 
+    # The portal sometimes answers a single request with 429 or 5xx and is
+    # fine a few seconds later. Reading (and logging in) is retried after
+    # these waits; the renew POST itself is never repeated.
+    retry_delays: tuple[float, ...] = (20, 60, 120)
+    max_retry_wait: float = 180
+
+    async def _with_retry(self, func, *args):
+        attempt = 0
+        while True:
+            try:
+                return await func(*args)
+            except LibraryConnectionError as err:
+                if attempt >= len(self.retry_delays):
+                    raise
+                wait = self.retry_delays[attempt]
+                if isinstance(err, LibraryRateLimitError):
+                    wait = max(wait, min(err.retry_after, self.max_retry_wait))
+                attempt += 1
+                _LOGGER.info(
+                    "Portal antwortet mit %s, neuer Versuch %s in %s s", err, attempt, wait
+                )
+                await asyncio.sleep(wait)
+
     # -- HTTP ---------------------------------------------------------------
 
     async def _request(self, method: str, url: str, **kwargs: Any) -> tuple[str, str]:
@@ -416,13 +439,13 @@ class LibraryClient:
 
     async def async_get_loans(self) -> list[Loan]:
         async with self._lock:
-            return parse_loans(await self._overview())
+            return parse_loans(await self._with_retry(self._overview))
 
     async def async_renew_due(self, today: date, lead_days: int) -> RenewResult:
         """Renew everything overdue or due within lead_days, then verify."""
         async with self._lock:
             result = RenewResult(checked_at=today.isoformat(), lead_days=lead_days)
-            overview = await self._overview()
+            overview = await self._with_retry(self._overview)
             loans = parse_loans(overview)
             result.loans = loans
             due = select_due(loans, today, lead_days)
@@ -463,7 +486,7 @@ class LibraryClient:
             _, result.portal_message = parse_renew_message(response_html)
 
             # Verify against a fresh overview.
-            after, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
+            after, _ = await self._with_retry(self._request, "GET", self._base_url + OVERVIEW_PATH)
             after_loans = parse_loans(after)
             result.loans = after_loans
             after_by_id = {loan.record_id: loan for loan in after_loans}

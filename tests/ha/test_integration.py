@@ -47,7 +47,10 @@ async def portal(socket_enabled):
     server = TestServer(make_app(state), host="localhost")
     await server.start_server()
     base = f"http://localhost:{server.port}"
-    with patch("custom_components.stadtbibliothek_osnabrueck.api.DEFAULT_BASE_URL", base):
+    with (
+        patch("custom_components.stadtbibliothek_osnabrueck.api.DEFAULT_BASE_URL", base),
+        patch("custom_components.stadtbibliothek_osnabrueck.api.LibraryClient.retry_delays", ()),
+    ):
         yield state
     await server.close()
 
