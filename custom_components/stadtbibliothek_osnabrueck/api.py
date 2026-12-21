@@ -653,14 +653,18 @@ class LibraryClient:
             after_by_id = {loan.record_id: loan for loan in after_loans}
             for loan in to_renew:
                 new = after_by_id.get(loan.record_id)
-                entry = loan.as_dict()
                 if new is not None and new.due_date > loan.due_date:
+                    # State after the renew ("Heute verlängert"). Right after
+                    # a renew the portal shows no count, so it is the count
+                    # before minus one.
+                    entry = new.as_dict()
                     entry["old_due_date"] = loan.due_date.isoformat()
-                    entry["due_date"] = new.due_date.isoformat()
-                    entry["renewals_left"] = new.renewals_left
-                    entry["last_renewal_used"] = loan.renewals_left == 1
+                    if new.renewals_left is None and loan.renewals_left is not None:
+                        entry["renewals_left"] = max(loan.renewals_left - 1, 0)
+                    entry["last_renewal_used"] = entry["renewals_left"] == 0
                     result.renewed.append(entry)
                 else:
+                    entry = loan.as_dict()
                     entry["reason"] = new.status if new is not None else "nicht mehr in der Liste"
                     result.failed.append(entry)
             if result.failed:

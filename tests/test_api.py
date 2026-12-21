@@ -138,6 +138,13 @@ async def test_renew_due():
     assert set(renewed) == {"id-abc", "id-schnee", "id-ueber"}
     assert renewed["id-schnee"]["last_renewal_used"] is True
     assert renewed["id-abc"]["last_renewal_used"] is False
+    # The portal shows "Heute verlängert" without a count: count before minus one.
+    assert renewed["id-abc"]["renewals_left"] == 3
+    assert renewed["id-schnee"]["renewals_left"] == 0
+    assert renewed["id-abc"]["renewed_today"] is True
+    assert renewed["id-abc"]["due_date"] == (TODAY + timedelta(days=24)).isoformat()
+    assert renewed["id-abc"]["old_due_date"] == d(2).isoformat()
+    assert "Heute verlängert" in renewed["id-abc"]["status"]
     assert [item["record_id"] for item in result.failed] == ["id-vorm"]
     assert [item["record_id"] for item in result.not_renewable] == ["id-reise"]
     assert "Folgende (1) Medien wurden verlängert" in result.portal_message
