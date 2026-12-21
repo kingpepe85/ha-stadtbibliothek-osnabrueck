@@ -120,3 +120,17 @@ async def test_entities_keep_last_data_on_error(hass: HomeAssistant, portal) -> 
     assert coordinator.last_update_success is False
     state = hass.states.get("sensor.stadtbibliothek_osnabruck_loans")
     assert state.state == "3"
+
+
+async def test_failed_renew_saves_debug_pages(hass: HomeAssistant, portal) -> None:
+    portal.loans[0].reserved = True
+    entry = await _setup(hass)
+    response = await hass.services.async_call(
+        DOMAIN, "renew_due", {}, blocking=True, return_response=True
+    )
+    await hass.async_block_till_done()
+    assert [item["record_id"] for item in response["failed"]] == ["id-a"]
+    folder = Path(hass.config.path("stadtbibliothek_osnabrueck_debug"))
+    names = sorted(p.name.split("_", 1)[1] for p in folder.glob("*.html"))
+    assert names == ["overview.html", "overview_after.html", "renew_response.html"]
+    assert await hass.config_entries.async_unload(entry.entry_id)

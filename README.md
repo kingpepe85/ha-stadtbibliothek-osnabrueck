@@ -84,7 +84,7 @@ Das Portal ist eine Liferay-Seite mit Apache-Wicket-Formularen. Die Integration:
 
 1. lädt die Startseite und schickt das Login-Formular ab
 2. lädt `/protected/my-account/overview` und liest die Tabelle `arena-renewal-table`
-3. hakt im Verlängern-Formular genau die Checkboxen der fälligen Zeilen an und schickt es mit dem Button „Entleihungen verlängern“ ab
+3. hakt im Verlängern-Formular genau die Checkboxen der fälligen Zeilen an und schickt es so ab, wie es der Browser beim Klick auf „Entleihungen verlängern“ tut: Der Button ist ein Wicket-Ajax-Button, das Formular geht deshalb per Ajax an dessen Adresse (ein normales Abschicken nimmt das Portal an, verlängert aber nichts)
 4. lädt die Übersicht neu und vergleicht die Rückgabedaten
 
 Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden deshalb direkt vor jedem Absenden frisch aus der Seite gelesen. Eine bestehende Sitzung wird weiterverwendet, angemeldet wird nur, wenn sie abgelaufen ist.
@@ -96,6 +96,10 @@ Zwischen den Seitenaufrufen macht die Integration Pausen wie ein Mensch: 2 bis 4
 - Ändert die Bibliothek das Portal, kann die Integration ausfallen. Sie meldet dann einen Fehler, statt etwas Falsches zu tun.
 - Das Portal zeigt Medien seitenweise. Stehen nicht alle Medien auf einer Seite, bricht die Integration ab. Abhilfe: im Portal unten bei „Anzeigen“ **Alle** wählen.
 - Direkt nach einer Verlängerung zeigt das Portal „Nicht verlängerbar / Heute verlängert“. Ob dabei die letzte Verlängerung verbraucht wurde, steht deshalb im Ergebnis des Laufs (`last_renewal_used`), nicht im Sensor.
+
+## Fehlersuche
+
+Schlägt eine Verlängerung fehl, schreibt die Integration eine Warnung mit der Meldung des Portals ins Home-Assistant-Log und legt die Portal-Seiten des Laufs im Konfigurationsordner unter `stadtbibliothek_osnabrueck_debug/` ab (Übersicht vorher, Antwort auf das Verlängern, Übersicht nachher). Die Dateien enthalten Ihre Entleihungen und Ihren Namen und werden beim nächsten Fehlschlag ersetzt.
 
 ## Sicherheit
 

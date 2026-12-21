@@ -13,6 +13,7 @@ fresh from the page right before each POST.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import re
@@ -38,6 +39,12 @@ _RENEWALS_LEFT_RE = re.compile(r"Verbleibende Verlängerungen\s*(\d+)")
 _PAGER_RE = re.compile(r"(\d+)\s*-\s*(\d+)\s+Medien von\s+(\d+)")
 _RENEWED_COUNT_RE = re.compile(r"Folgende\s*\((\d+)\)\s*Medien wurden verlängert")
 _ALL_RENEWED_RE = re.compile(r"Alle\s*\((\d+)\)\s*Medien wurden verlängert")
+_WICKET_AJAX_CALL_RE = re.compile(r"Wicket\.Ajax\.(?:ajax|post)\(\s*(?=\{)")
+_WICKET_SUBMIT_BY_ID_RE = re.compile(
+    r"wicketSubmitFormById\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'"
+)
+_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+_AJAX_REDIRECT_RE = re.compile(r"<redirect>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</redirect>", re.S)
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=45)
 DEFAULT_RETRY_AFTER = 15 * 60
@@ -103,8 +110,12 @@ class RenewResult:
     failed: list[dict[str, Any]] = field(default_factory=list)
     not_renewable: list[dict[str, Any]] = field(default_factory=list)
     portal_message: str | None = None
+    # How the renew was sent: "ajax" (like the browser's button) or "form".
+    method: str | None = None
     # The loans as read after the run, so callers need no extra login.
     loans: list[Loan] = field(default_factory=list, repr=False)
+    # Raw pages of the run, kept for troubleshooting when something failed.
+    debug_pages: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def nothing_due(self) -> bool:
@@ -113,6 +124,7 @@ class RenewResult:
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data.pop("loans", None)
+        data.pop("debug_pages", None)
         data["nothing_due"] = self.nothing_due
         return data
 
@@ -299,9 +311,114 @@ def parse_loans(html: str) -> list[Loan]:
     return loans
 
 
+def ajax_response_html(text: str) -> str:
+    """The HTML inside a Wicket <ajax-response>, or the text unchanged."""
+    if "<ajax-response" not in text:
+        return text
+    return "\n".join(_CDATA_RE.findall(text))
+
+
+def ajax_redirect(text: str) -> str | None:
+    """Target of a <redirect> in a Wicket <ajax-response>."""
+    if "<ajax-response" not in text:
+        return None
+    match = _AJAX_REDIRECT_RE.search(text)
+    return match.group(1).strip() if match else None
+
+
+def _js_object(text: str, start: int) -> str:
+    """The {...} literal starting at text[start], braces inside strings ignored."""
+    depth = 0
+    quote: str | None = None
+    escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return text[start:]
+
+
+def _js_field(obj: str, key: str) -> str | None:
+    match = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % re.escape(key), obj)
+    if not match:
+        return None
+    try:
+        return json.loads(f'"{match.group(1)}"')
+    except ValueError:
+        return match.group(1)
+
+
+def find_ajax_submit(html: str, button: Tag) -> dict[str, str] | None:
+    """Find the Wicket Ajax call that the browser makes for this button.
+
+    The portal's "Entleihungen verlängern" is a Wicket AjaxButton: a plain
+    form POST with the button's name is accepted, but does nothing. The
+    browser instead posts the form to a behavior URL with Wicket-Ajax
+    headers. Returns {"url": ..., "submitter": ...} or None.
+    """
+    button_id = button.get("id")
+    button_name = button.get("name")
+
+    # Wicket 6 and later: Wicket.Ajax.ajax({"u": ..., "c": <id>, "sc": <name>, ...})
+    for match in _WICKET_AJAX_CALL_RE.finditer(html):
+        obj = _js_object(html, match.end())
+        component = _js_field(obj, "c")
+        submitter = _js_field(obj, "sc")
+        url = _js_field(obj, "u")
+        if not url:
+            continue
+        if (button_id and component == button_id) or (button_name and submitter == button_name):
+            return {"url": url, "submitter": submitter or button_name or ""}
+
+    # Wicket 1.x: onclick="...wicketSubmitFormById('form', 'url', 'button', ...)"
+    match = _WICKET_SUBMIT_BY_ID_RE.search(button.get("onclick") or "")
+    if match is None:
+        match = next(
+            (m for m in _WICKET_SUBMIT_BY_ID_RE.finditer(html) if m.group(3) == button_name),
+            None,
+        )
+    if match is not None:
+        _form_id, url, submitter = match.groups()
+        return {"url": url.replace("&amp;", "&"), "submitter": submitter or button_name or ""}
+    return None
+
+
+def extract_feedback(html: str) -> list[str]:
+    """Messages the portal shows above the table (Wicket feedback, alerts)."""
+    soup = BeautifulSoup(ajax_response_html(html), "html.parser")
+    messages: list[str] = []
+    selectors = (
+        "[class*=feedbackPanel] li",
+        "[class*=arena-feedback]",
+        "[class*=portlet-msg]",
+        ".alert-error, .alert-danger, .alert-warning, .alert-success, .alert-info",
+    )
+    for selector in selectors:
+        for node in soup.select(selector):
+            if node.find_parent("table", class_="arena-renewal-table"):
+                continue
+            text = _text(node)
+            if text and text not in messages and not any(text in m for m in messages):
+                messages.append(text)
+    return messages[:10]
+
+
 def parse_renew_message(html: str) -> tuple[int | None, str | None]:
     """Read 'Folgende (N) Medien wurden verlängert' from the result page."""
-    text = _text(BeautifulSoup(html, "html.parser"))
+    text = _text(BeautifulSoup(ajax_response_html(html), "html.parser"))
     for regex in (_RENEWED_COUNT_RE, _ALL_RENEWED_RE):
         match = regex.search(text)
         if match:
@@ -373,12 +490,14 @@ class LibraryClient:
 
     # -- HTTP ---------------------------------------------------------------
 
-    async def _request(self, method: str, url: str, **kwargs: Any) -> tuple[str, str]:
+    async def _request(
+        self, method: str, url: str, headers: dict[str, str] | None = None, **kwargs: Any
+    ) -> tuple[str, str]:
         try:
             async with self._session.request(
                 method,
                 url,
-                headers=HEADERS,
+                headers={**HEADERS, **(headers or {})},
                 timeout=REQUEST_TIMEOUT,
                 allow_redirects=True,
                 **kwargs,
@@ -489,22 +608,48 @@ class LibraryClient:
                 if present.count(value) != 1:
                     raise LibraryParseError(f"Checkbox {value} nicht eindeutig")
 
-            data = serialize_form(
-                form,
-                checked={
-                    LOAN_CHECKBOX_NAME: wanted,
-                    f"{LOAN_CHECKBOX_NAME}:selectAll": set(),
-                },
-                submitter=RENEW_SUBMIT_NAME,
-            )
-            action = urljoin(self._base_url + OVERVIEW_PATH, form.get("action") or "")
+            checked = {
+                LOAN_CHECKBOX_NAME: wanted,
+                f"{LOAN_CHECKBOX_NAME}:selectAll": set(),
+            }
+            overview_url = self._base_url + OVERVIEW_PATH
+            button = form.find("input", attrs={"name": RENEW_SUBMIT_NAME})
+            ajax = find_ajax_submit(overview, button)
             await self._pause(self.pause_renew)
-            response_html, _ = await self._request("POST", action, data=data)
-            _, result.portal_message = parse_renew_message(response_html)
+            if ajax is not None:
+                # What the browser does: post the form to the button's Ajax
+                # behavior, the submitting button sent as name=1.
+                result.method = "ajax"
+                data = serialize_form(form, checked=checked)
+                data.append((ajax["submitter"], "1"))
+                response_html, _ = await self._request(
+                    "POST",
+                    urljoin(overview_url, ajax["url"]),
+                    data=data,
+                    headers={
+                        "Wicket-Ajax": "true",
+                        "Wicket-Ajax-BaseURL": OVERVIEW_PATH.lstrip("/"),
+                        "X-Requested-With": "XMLHttpRequest",
+                        "Accept": "text/xml",
+                    },
+                )
+                redirect = ajax_redirect(response_html)
+                if redirect:
+                    response_html, _ = await self._request("GET", urljoin(overview_url, redirect))
+            else:
+                result.method = "form"
+                data = serialize_form(form, checked=checked, submitter=RENEW_SUBMIT_NAME)
+                action = urljoin(overview_url, form.get("action") or "")
+                response_html, _ = await self._request("POST", action, data=data)
+            _, renew_message = parse_renew_message(response_html)
+            feedback = extract_feedback(response_html)
+            result.portal_message = renew_message or (" | ".join(feedback) or None)
+            result.debug_pages = {"overview": overview, "renew_response": response_html}
 
             # Verify against a fresh overview.
             await self._pause(self.pause_page)
-            after, _ = await self._with_retry(self._request, "GET", self._base_url + OVERVIEW_PATH)
+            after, _ = await self._with_retry(self._request, "GET", overview_url)
+            result.debug_pages["overview_after"] = after
             after_loans = parse_loans(after)
             result.loans = after_loans
             after_by_id = {loan.record_id: loan for loan in after_loans}
@@ -520,4 +665,19 @@ class LibraryClient:
                 else:
                     entry["reason"] = new.status if new is not None else "nicht mehr in der Liste"
                     result.failed.append(entry)
+            if result.failed:
+                _LOGGER.warning(
+                    "Verlängerung ohne Wirkung für %s (Weg: %s, Meldung des Portals: %s)",
+                    ", ".join(entry["title"] for entry in result.failed),
+                    result.method,
+                    result.portal_message or "keine",
+                )
+            else:
+                result.debug_pages = {}
+            _LOGGER.info(
+                "Verlängert: %s, fehlgeschlagen: %s, nicht verlängerbar: %s",
+                len(result.renewed),
+                len(result.failed),
+                len(result.not_renewable),
+            )
             return result

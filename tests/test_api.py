@@ -127,11 +127,13 @@ async def test_renew_due():
         await session.close()
         await server.close()
 
-    # Exactly the due + renewable rows were sent, plus the submit button.
+    # Exactly the due + renewable rows were sent, plus the submit button
+    # the way Wicket's Ajax sends it.
+    assert result.method == "ajax"
     post = state.renew_posts[0]
     sent = sorted(v for k, v in post if k == "loansCheckboxGroup")
     assert sent == ["check1", "check2", "check3", "check5"]
-    assert ("renewLoansSubmit", "Entleihungen verlängern") in post
+    assert ("renewLoansSubmit", "1") in post
     assert not any(k == "loansCheckboxGroup:selectAll" for k, _ in post)
     assert ("loansSortBySelect", "RENEWAL") in post
 
@@ -144,6 +146,63 @@ async def test_renew_due():
     assert result.portal_message.startswith("Folgende (3)")
     # Mama Muh (due in 4 days) and Hugo stay untouched.
     assert state.loans[6].due == d(4) and state.loans[0].due == d(11)
+
+
+async def test_renew_with_plain_submit_button():
+    state = PortalState(sample_loans(), ajax_renew=False)
+    server, session, client = await _client(state)
+    try:
+        result = await client.async_renew_due(TODAY, 3)
+    finally:
+        await session.close()
+        await server.close()
+    assert result.method == "form"
+    assert ("renewLoansSubmit", "Entleihungen verlängern") in state.renew_posts[0]
+    assert {item["record_id"] for item in result.renewed} == {"id-abc", "id-schnee", "id-ueber"}
+
+
+async def test_failed_renew_keeps_debug_pages(caplog):
+    state = PortalState([FakeLoan("id-vorm", "Vorgemerkt", d(0), 2, reserved=True)])
+    server, session, client = await _client(state)
+    try:
+        result = await client.async_renew_due(TODAY, 0)
+    finally:
+        await session.close()
+        await server.close()
+    assert [item["record_id"] for item in result.failed] == ["id-vorm"]
+    assert set(result.debug_pages) == {"overview", "renew_response", "overview_after"}
+    assert "debug_pages" not in result.as_dict()
+    assert "Verlängerung ohne Wirkung für Vorgemerkt" in caplog.text
+
+
+def test_find_ajax_submit():
+    html = overview_html(PortalState(sample_loans()))
+    soup = api.BeautifulSoup(html, "html.parser")
+    button = soup.find("input", attrs={"name": "renewLoansSubmit"})
+    found = api.find_ajax_submit(html, button)
+    assert found["submitter"] == "renewLoansSubmit"
+    assert found["url"].startswith("/protected/my-account/overview?p_p_id=loansWicket&p_p_lifecycle=2")
+    assert "wicket/page?" in found["url"]
+
+    no_script = overview_html(PortalState(sample_loans(), ajax_renew=False))
+    button = api.BeautifulSoup(no_script, "html.parser").find("input", attrs={"name": "renewLoansSubmit"})
+    assert api.find_ajax_submit(no_script, button) is None
+
+    legacy = ('<input type="submit" name="renewLoansSubmit" onclick="var wcall=wicketSubmitFormById('
+              "'f1', '?wicket:interface=:3:renew::IActivePageBehaviorListener:0:&amp;x=1', "
+              "'renewLoansSubmit', null, null);return false;\">")
+    button = api.BeautifulSoup(legacy, "html.parser").find("input")
+    assert api.find_ajax_submit(legacy, button)["url"].endswith(":0:&x=1")
+
+
+def test_ajax_response_parsing():
+    xml = ('<ajax-response><component id="a"><![CDATA[<ul class="feedbackPanel">'
+           '<li class="feedbackPanelERROR"><span>Konto gesperrt</span></li></ul>'
+           '<p>Alle (2) Medien wurden verlängert</p>]]></component></ajax-response>')
+    assert api.parse_renew_message(xml)[0] == 2
+    assert api.extract_feedback(xml) == ["Konto gesperrt"]
+    assert api.ajax_redirect(xml) is None
+    assert api.ajax_redirect("<ajax-response><redirect><![CDATA[/x?y=1]]></redirect></ajax-response>") == "/x?y=1"
 
 
 async def test_nothing_due_sends_nothing():

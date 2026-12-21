@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -24,6 +25,7 @@ from .const import CONF_LEAD_DAYS, DEFAULT_LEAD_DAYS, DOMAIN, EVENT_RENEWED, UPD
 _LOGGER = logging.getLogger(__name__)
 
 RETRY_AFTER_ERROR = 30 * 60
+DEBUG_DIR = "stadtbibliothek_osnabrueck_debug"
 
 type LibraryConfigEntry = ConfigEntry[LibraryCoordinator]
 
@@ -75,6 +77,8 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
         except LibraryAuthError:
             self.config_entry.async_start_reauth(self.hass)
             raise
+        if result.failed and result.debug_pages:
+            await self._async_save_debug_pages(result.debug_pages)
         self.last_renew = result
         self.last_renew_at = dt_util.now()
         self.hass.bus.async_fire(
@@ -87,3 +91,26 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
         else:
             self.async_update_listeners()
         return result
+
+    async def _async_save_debug_pages(self, pages: dict[str, str]) -> None:
+        """Keep the portal's pages of a failed run for troubleshooting.
+
+        They contain the loans and the patron's name, so they stay in the
+        Home Assistant config folder and are overwritten by the next failure.
+        """
+        folder = Path(self.hass.config.path(DEBUG_DIR))
+        stamp = dt_util.now().strftime("%Y%m%d-%H%M%S")
+
+        def _write() -> None:
+            folder.mkdir(exist_ok=True)
+            for old in folder.glob("*.html"):
+                old.unlink()
+            for name, html in pages.items():
+                (folder / f"{stamp}_{name}.html").write_text(html, encoding="utf-8")
+
+        try:
+            await self.hass.async_add_executor_job(_write)
+        except OSError as err:
+            _LOGGER.warning("Diagnose-Seiten nicht gespeichert: %s", err)
+            return
+        _LOGGER.warning("Portal-Seiten des fehlgeschlagenen Laufs gespeichert in %s", folder)

@@ -31,6 +31,9 @@ class PortalState:
     login_posts: int = 0
     max_logins: int | None = None  # more login POSTs than this get HTTP 429
     flaky_logins: int = 0  # the next N login POSTs get HTTP 429, later ones work
+    # Like the real portal: the renew button is a Wicket AjaxButton, a plain
+    # form POST with its name does nothing. False: a plain submit button.
+    ajax_renew: bool = True
 
 
 HEADER_IN = '<header><a href="/logout">Abmelden</a></header>'
@@ -45,6 +48,16 @@ LOGIN_FORM = """
   <button type="submit">Anmelden</button>
 </form></div>
 """
+
+
+AJAX_SCRIPT = """<script type="text/javascript">
+/*<![CDATA[*/
+Wicket.Event.add(window, "domready", function(event) {
+Wicket.Ajax.ajax({"f":"id__loansWicket__WAR__arenaportlet____1be","u":"\\/protected\\/my-account\\/overview?p_p_id=loansWicket&p_p_lifecycle=2&_loansWicket__wu=.\\/wicket\\/page?{v}-1.IBehaviorListener.0-renewLoansSubmit&p_auth=xyz","e":"click","c":"id__loansWicket__WAR__arenaportlet____2b","sc":"renewLoansSubmit","m":"POST","pre":[function(attrs){return true;}]});;
+Wicket.Ajax.ajax({"u":"\\/protected\\/my-account\\/overview?p_p_lifecycle=2&print=1","e":"click","c":"idPrint"});;
+});
+/*]]>*/
+</script>"""
 
 
 def fmt(d: date) -> str:
@@ -83,11 +96,12 @@ def overview_html(state: PortalState) -> str:
     n = len(state.loans)
     shown = n - 1 if state.hide_pager_total and n else n
     rows = "".join(row(i, loan) for i, loan in enumerate(state.loans))
+    script = AJAX_SCRIPT.replace("{v}", str(state.version)) if state.ajax_renew else ""
     return f"""<html><body>{HEADER_IN}
 <form method="post" action="/protected/my-account/overview?p_p_id=loansWicket&amp;p_p_lifecycle=1&amp;_loansWicket__wu=./wicket/page?{state.version}&amp;p_auth=xyz">
   <input type="hidden" name="id__loansWicket__WAR__arenaportlet____1be_hf_0" value="">
   <select name="loansSortBySelect"><option value="RENEWAL" selected="selected">Status</option><option value="DATE">Datum</option></select>
-  <input type="submit" name="renewLoansSubmit" value="Entleihungen verlängern">
+  <input type="submit" name="renewLoansSubmit" id="id__loansWicket__WAR__arenaportlet____2b" value="Entleihungen verlängern">
   <input type="button" value="Drucken">
   <span class="arena-new-paging-current">1-{shown} Medien von {n}</span>
   <table class="table arena-renewal-table">
@@ -96,7 +110,7 @@ def overview_html(state: PortalState) -> str:
     <tbody>{rows}</tbody>
   </table>
   <select name="viewResultPerItem"><option value="0" selected="selected">Alle</option></select>
-</form></body></html>"""
+</form>{script}</body></html>"""
 
 
 def make_app(state: PortalState) -> web.Application:
@@ -144,6 +158,13 @@ def make_app(state: PortalState) -> web.Application:
         state.renew_posts.append(list(data.items()))
         if "renewLoansSubmit" not in data:
             raise web.HTTPBadRequest()
+        is_ajax = request.query.get("p_p_lifecycle") == "2"
+        if state.ajax_renew and not is_ajax:
+            # The AjaxButton ignores a plain submit: same page, nothing renewed.
+            state.version += 1
+            return web.Response(text=overview_html(state), content_type="text/html")
+        if is_ajax and request.headers.get("Wicket-Ajax") != "true":
+            raise web.HTTPBadRequest()
         picked = {int(v[5:]) for k, v in data.items() if k == "loansCheckboxGroup"}
         renewed = []
         for i in sorted(picked):
@@ -153,8 +174,19 @@ def make_app(state: PortalState) -> web.Application:
                 loan.left -= 1
                 loan.renewed_today = True
                 renewed.append(loan)
-        body = (f"<html><body>{HEADER_IN}<div>Folgende ({len(renewed)}) Medien wurden verlängert. "
-                "Hier klicken, um nach unten zu scrollen.</div></body></html>")
+        refused = [state.loans[i] for i in sorted(picked) if state.loans[i] not in renewed]
+        feedback = "".join(
+            f'<li class="feedbackPanelERROR"><span>{loan.title}: Vorgemerkt</span></li>'
+            for loan in refused
+        )
+        panel = (f'<div><ul class="feedbackPanel">{feedback}</ul>'
+                 f"<div>Folgende ({len(renewed)}) Medien wurden verlängert. "
+                 "Hier klicken, um nach unten zu scrollen.</div></div>")
+        if is_ajax:
+            body = ('<?xml version="1.0" encoding="UTF-8"?><ajax-response>'
+                    f'<component id="renewPanel"><![CDATA[{panel}]]></component></ajax-response>')
+            return web.Response(text=body, content_type="text/xml")
+        body = f"<html><body>{HEADER_IN}{panel}</body></html>"
         return web.Response(text=body, content_type="text/html")
 
     app = web.Application()
