@@ -396,6 +396,47 @@ def find_ajax_submit(html: str, button: Tag) -> dict[str, str] | None:
     return None
 
 
+def describe_renew_markup(html: str, response_html: str) -> str:
+    """Short excerpt of what matters for the renew, for the log.
+
+    Only markup around the renew button and its scripts, no loan rows.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    lines: list[str] = []
+    button = soup.find(attrs={"name": RENEW_SUBMIT_NAME})
+    lines.append(f"Button: {str(button)[:600] if button is not None else 'nicht gefunden'}")
+    form = button.find_parent("form") if button is not None else None
+    if form is not None:
+        attrs = " ".join(f'{k}="{v}"' for k, v in form.attrs.items())
+        lines.append(f"Formular: <form {attrs[:600]}>")
+        submits = [
+            str(el)[:300]
+            for el in form.find_all(["input", "button", "a"])
+            if (el.get("type") or "").lower() in ("submit", "button", "image") or el.name in ("button", "a")
+        ]
+        lines.append(f"Buttons/Links im Formular ({len(submits)}): " + " || ".join(submits[:8]))
+    keys = {RENEW_SUBMIT_NAME, "renew", "Verläng", "verläng"}
+    if button is not None and button.get("id"):
+        keys.add(button["id"])
+    scripts = [tag.get_text() for tag in soup.find_all("script")]
+    lines.append(
+        f"Skripte: {len(scripts)}, mit Wicket.Ajax: {sum('Wicket.Ajax' in t for t in scripts)}, "
+        f"externe: {[tag.get('src') for tag in soup.find_all('script') if tag.get('src')][:15]}"
+    )
+    for text in scripts:
+        for key in keys:
+            index = text.find(key)
+            if index >= 0:
+                lines.append(f"Skript um '{key}': {text[max(0, index - 700): index + 400]!r}")
+                break
+    for match in list(re.finditer(r"Wicket\.Ajax\.\w+\(", html))[:4]:
+        lines.append(f"Wicket-Aufruf: {html[match.start(): match.start() + 400]!r}")
+    answer = _text(BeautifulSoup(ajax_response_html(response_html), "html.parser"))
+    index = answer.find("Entleihungen")
+    lines.append(f"Antwort ({len(response_html)} Zeichen): {answer[max(0, index - 200): index + 600]!r}")
+    return "\n".join(lines)
+
+
 def extract_feedback(html: str) -> list[str]:
     """Messages the portal shows above the table (Wicket feedback, alerts)."""
     soup = BeautifulSoup(ajax_response_html(html), "html.parser")
@@ -671,6 +712,10 @@ class LibraryClient:
                     ", ".join(entry["title"] for entry in result.failed),
                     result.method,
                     result.portal_message or "keine",
+                )
+                _LOGGER.warning(
+                    "Diagnose zum Verlängern:\n%s",
+                    describe_renew_markup(overview, response_html),
                 )
             else:
                 result.debug_pages = {}
