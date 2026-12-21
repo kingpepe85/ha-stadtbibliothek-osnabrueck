@@ -84,7 +84,7 @@ Das Portal ist eine Liferay-Seite mit Apache-Wicket-Formularen. Die Integration:
 
 1. lädt die Startseite und schickt das Login-Formular ab
 2. lädt `/protected/my-account/overview` und liest die Tabelle `arena-renewal-table`
-3. hakt im Verlängern-Formular genau die Checkboxen der fälligen Zeilen an und schickt es so ab, wie es der Browser beim Klick auf „Entleihungen verlängern“ tut: Der Button ist ein Wicket-Ajax-Button, das Formular geht deshalb per Ajax an dessen Adresse (ein normales Abschicken nimmt das Portal an, verlängert aber nichts)
+3. klickt bei jedem fälligen Medium den „Verlängern“-Button der Zeile (ein einfacher Link), eins nach dem anderen und jeweils auf der zuletzt geladenen Seite. Fehlen diese Buttons, hakt sie im Formular die fälligen Zeilen an und schickt es mit „Entleihungen verlängern“ ab
 4. lädt die Übersicht neu und vergleicht die Rückgabedaten
 
 Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden deshalb direkt vor jedem Absenden frisch aus der Seite gelesen. Eine bestehende Sitzung wird weiterverwendet, angemeldet wird nur, wenn sie abgelaufen ist.

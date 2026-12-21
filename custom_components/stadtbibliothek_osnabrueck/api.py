@@ -13,7 +13,6 @@ fresh from the page right before each POST.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import random
 import re
@@ -39,12 +38,8 @@ _RENEWALS_LEFT_RE = re.compile(r"Verbleibende Verlängerungen\s*(\d+)")
 _PAGER_RE = re.compile(r"(\d+)\s*-\s*(\d+)\s+Medien von\s+(\d+)")
 _RENEWED_COUNT_RE = re.compile(r"Folgende\s*\((\d+)\)\s*Medien wurden verlängert")
 _ALL_RENEWED_RE = re.compile(r"Alle\s*\((\d+)\)\s*Medien wurden verlängert")
-_WICKET_AJAX_CALL_RE = re.compile(r"Wicket\.Ajax\.(?:ajax|post)\(\s*(?=\{)")
-_WICKET_SUBMIT_BY_ID_RE = re.compile(
-    r"wicketSubmitFormById\(\s*'([^']*)'\s*,\s*'([^']*)'\s*,\s*'([^']*)'"
-)
-_CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
-_AJAX_REDIRECT_RE = re.compile(r"<redirect>\s*(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?\s*</redirect>", re.S)
+# Wicket 1.4 renders a Link on an <input> as an onclick that sets the location.
+_LOCATION_RE = re.compile(r"location\.href\s*=\s*'([^']+)'")
 
 REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=45)
 DEFAULT_RETRY_AFTER = 15 * 60
@@ -91,12 +86,15 @@ class Loan:
     overdue: bool
     status: str
     checkbox_value: str | None = None
+    # The row's own "Verlängern" link (renews just this item).
+    renew_url: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Serializable form for state attributes and service responses."""
         data = asdict(self)
         data["due_date"] = self.due_date.isoformat()
         data.pop("checkbox_value", None)
+        data.pop("renew_url", None)
         return data
 
 
@@ -110,7 +108,7 @@ class RenewResult:
     failed: list[dict[str, Any]] = field(default_factory=list)
     not_renewable: list[dict[str, Any]] = field(default_factory=list)
     portal_message: str | None = None
-    # How the renew was sent: "ajax" (like the browser's button) or "form".
+    # How the renew was sent: "link" (each row's own button) or "form".
     method: str | None = None
     # The loans as read after the run, so callers need no extra login.
     loans: list[Loan] = field(default_factory=list, repr=False)
@@ -197,7 +195,11 @@ def serialize_form(
     data: list[tuple[str, str]] = []
     for element in form.find_all(["input", "select", "textarea", "button"]):
         name = element.get("name")
-        if not name or element.has_attr("disabled"):
+        if not name:
+            continue
+        # The portal ships the renew button disabled and enables it with
+        # JavaScript once a row is ticked, so the submitter counts anyway.
+        if element.has_attr("disabled") and name != submitter:
             continue
         tag = element.name
         if tag == "input":
@@ -227,6 +229,21 @@ def serialize_form(
             if name == submitter:
                 data.append((name, element.get("value", "")))
     return data
+
+
+def find_row_renew_url(row: Tag) -> str | None:
+    """URL behind the row's own "Verlängern" button, if it is usable."""
+    for element in row.find_all(["input", "button", "a"]):
+        label = element.get("value") or _text(element)
+        if label.strip() != "Verlängern" or element.has_attr("disabled"):
+            continue
+        match = _LOCATION_RE.search(element.get("onclick") or "")
+        if match:
+            return match.group(1).replace("&amp;", "&")
+        href = element.get("href")
+        if href and not href.startswith(("#", "javascript:")):
+            return href
+    return None
 
 
 def parse_loans(html: str) -> list[Loan]:
@@ -287,6 +304,7 @@ def parse_loans(html: str) -> list[Loan]:
                 overdue="arena-loan-overdue-true" in classes,
                 status=status,
                 checkbox_value=checkbox_value,
+                renew_url=find_row_renew_url(row),
             )
         )
 
@@ -311,95 +329,10 @@ def parse_loans(html: str) -> list[Loan]:
     return loans
 
 
-def ajax_response_html(text: str) -> str:
-    """The HTML inside a Wicket <ajax-response>, or the text unchanged."""
-    if "<ajax-response" not in text:
-        return text
-    return "\n".join(_CDATA_RE.findall(text))
-
-
-def ajax_redirect(text: str) -> str | None:
-    """Target of a <redirect> in a Wicket <ajax-response>."""
-    if "<ajax-response" not in text:
-        return None
-    match = _AJAX_REDIRECT_RE.search(text)
-    return match.group(1).strip() if match else None
-
-
-def _js_object(text: str, start: int) -> str:
-    """The {...} literal starting at text[start], braces inside strings ignored."""
-    depth = 0
-    quote: str | None = None
-    escaped = False
-    for index in range(start, len(text)):
-        char = text[index]
-        if quote:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : index + 1]
-    return text[start:]
-
-
-def _js_field(obj: str, key: str) -> str | None:
-    match = re.search(r'"%s"\s*:\s*"((?:[^"\\]|\\.)*)"' % re.escape(key), obj)
-    if not match:
-        return None
-    try:
-        return json.loads(f'"{match.group(1)}"')
-    except ValueError:
-        return match.group(1)
-
-
-def find_ajax_submit(html: str, button: Tag) -> dict[str, str] | None:
-    """Find the Wicket Ajax call that the browser makes for this button.
-
-    The portal's "Entleihungen verlängern" is a Wicket AjaxButton: a plain
-    form POST with the button's name is accepted, but does nothing. The
-    browser instead posts the form to a behavior URL with Wicket-Ajax
-    headers. Returns {"url": ..., "submitter": ...} or None.
-    """
-    button_id = button.get("id")
-    button_name = button.get("name")
-
-    # Wicket 6 and later: Wicket.Ajax.ajax({"u": ..., "c": <id>, "sc": <name>, ...})
-    for match in _WICKET_AJAX_CALL_RE.finditer(html):
-        obj = _js_object(html, match.end())
-        component = _js_field(obj, "c")
-        submitter = _js_field(obj, "sc")
-        url = _js_field(obj, "u")
-        if not url:
-            continue
-        if (button_id and component == button_id) or (button_name and submitter == button_name):
-            return {"url": url, "submitter": submitter or button_name or ""}
-
-    # Wicket 1.x: onclick="...wicketSubmitFormById('form', 'url', 'button', ...)"
-    match = _WICKET_SUBMIT_BY_ID_RE.search(button.get("onclick") or "")
-    if match is None:
-        match = next(
-            (m for m in _WICKET_SUBMIT_BY_ID_RE.finditer(html) if m.group(3) == button_name),
-            None,
-        )
-    if match is not None:
-        _form_id, url, submitter = match.groups()
-        return {"url": url.replace("&amp;", "&"), "submitter": submitter or button_name or ""}
-    return None
-
-
 def describe_renew_markup(html: str, response_html: str) -> str:
     """Short excerpt of what matters for the renew, for the log.
 
-    Only markup around the renew button and its scripts, no loan rows.
+    The renew controls of the form and of the first row, no loan list.
     """
     soup = BeautifulSoup(html, "html.parser")
     lines: list[str] = []
@@ -408,38 +341,31 @@ def describe_renew_markup(html: str, response_html: str) -> str:
     form = button.find_parent("form") if button is not None else None
     if form is not None:
         attrs = " ".join(f'{k}="{v}"' for k, v in form.attrs.items())
-        lines.append(f"Formular: <form {attrs[:600]}>")
-        submits = [
-            str(el)[:300]
-            for el in form.find_all(["input", "button", "a"])
-            if (el.get("type") or "").lower() in ("submit", "button", "image") or el.name in ("button", "a")
-        ]
-        lines.append(f"Buttons/Links im Formular ({len(submits)}): " + " || ".join(submits[:8]))
-    keys = {RENEW_SUBMIT_NAME, "renew", "Verläng", "verläng"}
-    if button is not None and button.get("id"):
-        keys.add(button["id"])
+        lines.append(f"Formular: <form {attrs[:800]}>")
+    table = soup.find("table", class_="arena-renewal-table")
+    row = None
+    if table is not None:
+        row = next((r for r in table.find_all("tr") if r.find("td", class_="arena-renewal-loan")), None)
+    if row is not None:
+        lines.append(f"Zeile: <tr class=\"{' '.join(row.get('class') or [])}\">")
+        for element in row.find_all(["input", "button"]):
+            lines.append(f"  Element: {str(element)[:1500]}")
     scripts = [tag.get_text() for tag in soup.find_all("script")]
-    lines.append(
-        f"Skripte: {len(scripts)}, mit Wicket.Ajax: {sum('Wicket.Ajax' in t for t in scripts)}, "
-        f"externe: {[tag.get('src') for tag in soup.find_all('script') if tag.get('src')][:15]}"
-    )
     for text in scripts:
-        for key in keys:
-            index = text.find(key)
-            if index >= 0:
-                lines.append(f"Skript um '{key}': {text[max(0, index - 700): index + 400]!r}")
-                break
-    for match in list(re.finditer(r"Wicket\.Ajax\.\w+\(", html))[:4]:
-        lines.append(f"Wicket-Aufruf: {html[match.start(): match.start() + 400]!r}")
-    answer = _text(BeautifulSoup(ajax_response_html(response_html), "html.parser"))
-    index = answer.find("Entleihungen")
-    lines.append(f"Antwort ({len(response_html)} Zeichen): {answer[max(0, index - 200): index + 600]!r}")
+        index = text.find(RENEW_SUBMIT_NAME)
+        if index < 0 and button is not None and button.get("id"):
+            index = text.find(button["id"])
+        if index >= 0:
+            lines.append(f"Skript: {text[max(0, index - 700): index + 400]!r}")
+    answer = _text(BeautifulSoup(response_html, "html.parser"))
+    index = answer.find("Meine Entleihungen")
+    lines.append(f"Antwort ({len(response_html)} Zeichen): {answer[max(0, index - 300): index + 500]!r}")
     return "\n".join(lines)
 
 
 def extract_feedback(html: str) -> list[str]:
     """Messages the portal shows above the table (Wicket feedback, alerts)."""
-    soup = BeautifulSoup(ajax_response_html(html), "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     messages: list[str] = []
     selectors = (
         "[class*=feedbackPanel] li",
@@ -459,7 +385,7 @@ def extract_feedback(html: str) -> list[str]:
 
 def parse_renew_message(html: str) -> tuple[int | None, str | None]:
     """Read 'Folgende (N) Medien wurden verlängert' from the result page."""
-    text = _text(BeautifulSoup(ajax_response_html(html), "html.parser"))
+    text = _text(BeautifulSoup(html, "html.parser"))
     for regex in (_RENEWED_COUNT_RE, _ALL_RENEWED_RE):
         match = regex.search(text)
         if match:
@@ -617,6 +543,77 @@ class LibraryClient:
         async with self._lock:
             return parse_loans(await self._with_retry(self._overview))
 
+    async def _renew_by_links(
+        self, overview: str, to_renew: list[Loan], result: RenewResult
+    ) -> str:
+        """Click each row's own "Verlängern", one after the other.
+
+        Every click gives a new page version, so the next link is always
+        taken from the page the previous click returned.
+        """
+        current = overview
+        messages: list[str] = []
+        response_html = ""
+        for index, loan in enumerate(to_renew):
+            if index:
+                fresh = {item.record_id: item for item in parse_loans(current)}.get(loan.record_id)
+                url = fresh.renew_url if fresh is not None else None
+            else:
+                url = loan.renew_url
+            if not url:
+                messages.append(f"{loan.title}: kein Verlängern-Link")
+                continue
+            await self._pause(self.pause_renew)
+            response_html, _ = await self._request(
+                "GET", urljoin(self._base_url + OVERVIEW_PATH, url)
+            )
+            _, message = parse_renew_message(response_html)
+            for text in [message, *extract_feedback(response_html)]:
+                if text and text not in messages:
+                    messages.append(text)
+            if "arena-renewal-table" in response_html:
+                current = response_html
+            else:
+                await self._pause(self.pause_page)
+                current, _ = await self._with_retry(
+                    self._request, "GET", self._base_url + OVERVIEW_PATH
+                )
+        result.portal_message = " | ".join(messages) or None
+        return response_html
+
+    async def _renew_by_form(self, overview: str, to_renew: list[Loan]) -> str:
+        """Tick the rows and press "Entleihungen verlängern"."""
+        soup = BeautifulSoup(overview, "html.parser")
+        form = find_renew_form(soup)
+        if form is None:
+            raise LibraryParseError("Verlängern-Formular nicht gefunden")
+
+        # Every value we send must belong to exactly one checkbox in this
+        # very form, i.e. to the row we parsed it from.
+        wanted = {loan.checkbox_value for loan in to_renew}
+        if None in wanted:
+            raise LibraryParseError("Zeile ohne Checkbox")
+        present = [
+            el.get("value")
+            for el in form.find_all("input", attrs={"type": "checkbox", "name": LOAN_CHECKBOX_NAME})
+        ]
+        for value in wanted:
+            if present.count(value) != 1:
+                raise LibraryParseError(f"Checkbox {value} nicht eindeutig")
+
+        data = serialize_form(
+            form,
+            checked={
+                LOAN_CHECKBOX_NAME: wanted,
+                f"{LOAN_CHECKBOX_NAME}:selectAll": set(),
+            },
+            submitter=RENEW_SUBMIT_NAME,
+        )
+        action = urljoin(self._base_url + OVERVIEW_PATH, form.get("action") or "")
+        await self._pause(self.pause_renew)
+        response_html, _ = await self._request("POST", action, data=data)
+        return response_html
+
     async def async_renew_due(self, today: date, lead_days: int) -> RenewResult:
         """Renew everything overdue or due within lead_days, then verify."""
         async with self._lock:
@@ -626,65 +623,25 @@ class LibraryClient:
             result.loans = loans
             due = select_due(loans, today, lead_days)
 
-            to_renew = [loan for loan in due if loan.renewable and loan.checkbox_value]
+            to_renew = [
+                loan for loan in due if loan.renewable and (loan.renew_url or loan.checkbox_value)
+            ]
             result.not_renewable = [
                 loan.as_dict() for loan in due if loan not in to_renew
             ]
             if not to_renew:
                 return result
 
-            soup = BeautifulSoup(overview, "html.parser")
-            form = find_renew_form(soup)
-            if form is None:
-                raise LibraryParseError("Verlängern-Formular nicht gefunden")
-
-            # Every value we send must belong to exactly one checkbox in this
-            # very form, i.e. to the row we parsed it from.
-            wanted = {loan.checkbox_value for loan in to_renew}
-            present = [
-                el.get("value")
-                for el in form.find_all("input", attrs={"type": "checkbox", "name": LOAN_CHECKBOX_NAME})
-            ]
-            for value in wanted:
-                if present.count(value) != 1:
-                    raise LibraryParseError(f"Checkbox {value} nicht eindeutig")
-
-            checked = {
-                LOAN_CHECKBOX_NAME: wanted,
-                f"{LOAN_CHECKBOX_NAME}:selectAll": set(),
-            }
             overview_url = self._base_url + OVERVIEW_PATH
-            button = form.find("input", attrs={"name": RENEW_SUBMIT_NAME})
-            ajax = find_ajax_submit(overview, button)
-            await self._pause(self.pause_renew)
-            if ajax is not None:
-                # What the browser does: post the form to the button's Ajax
-                # behavior, the submitting button sent as name=1.
-                result.method = "ajax"
-                data = serialize_form(form, checked=checked)
-                data.append((ajax["submitter"], "1"))
-                response_html, _ = await self._request(
-                    "POST",
-                    urljoin(overview_url, ajax["url"]),
-                    data=data,
-                    headers={
-                        "Wicket-Ajax": "true",
-                        "Wicket-Ajax-BaseURL": OVERVIEW_PATH.lstrip("/"),
-                        "X-Requested-With": "XMLHttpRequest",
-                        "Accept": "text/xml",
-                    },
-                )
-                redirect = ajax_redirect(response_html)
-                if redirect:
-                    response_html, _ = await self._request("GET", urljoin(overview_url, redirect))
+            if all(loan.renew_url for loan in to_renew):
+                result.method = "link"
+                response_html = await self._renew_by_links(overview, to_renew, result)
             else:
                 result.method = "form"
-                data = serialize_form(form, checked=checked, submitter=RENEW_SUBMIT_NAME)
-                action = urljoin(overview_url, form.get("action") or "")
-                response_html, _ = await self._request("POST", action, data=data)
-            _, renew_message = parse_renew_message(response_html)
-            feedback = extract_feedback(response_html)
-            result.portal_message = renew_message or (" | ".join(feedback) or None)
+                response_html = await self._renew_by_form(overview, to_renew)
+                _, renew_message = parse_renew_message(response_html)
+                feedback = extract_feedback(response_html)
+                result.portal_message = renew_message or (" | ".join(feedback) or None)
             result.debug_pages = {"overview": overview, "renew_response": response_html}
 
             # Verify against a fresh overview.

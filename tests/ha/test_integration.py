@@ -101,8 +101,8 @@ async def test_entities_and_renew(hass: HomeAssistant, portal) -> None:
     button = next(e for e in states if e.startswith("button.") and e.endswith("_renew_due_items"))
     await hass.services.async_call("button", "press", {"entity_id": button}, blocking=True)
     await hass.async_block_till_done()
-    # Second run: nothing due any more, nothing posted.
-    assert len(portal.renew_posts) == 1
+    # Second run: nothing due any more, nothing clicked.
+    assert len(portal.renew_gets) == 1 and portal.renew_posts == []
     # Flow check, setup and both runs: one login for the flow, one for the entry.
     assert portal.login_posts == 2
     assert hass.states.get("sensor.stadtbibliothek_osnabruck_loans").state == "3"

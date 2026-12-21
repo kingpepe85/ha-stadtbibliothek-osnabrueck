@@ -127,15 +127,12 @@ async def test_renew_due():
         await session.close()
         await server.close()
 
-    # Exactly the due + renewable rows were sent, plus the submit button
-    # the way Wicket's Ajax sends it.
-    assert result.method == "ajax"
-    post = state.renew_posts[0]
-    sent = sorted(v for k, v in post if k == "loansCheckboxGroup")
-    assert sent == ["check1", "check2", "check3", "check5"]
-    assert ("renewLoansSubmit", "1") in post
-    assert not any(k == "loansCheckboxGroup:selectAll" for k, _ in post)
-    assert ("loansSortBySelect", "RENEWAL") in post
+    # Each due row's own "Verlängern" was clicked once, each time on the
+    # page the previous click returned (older page versions expire).
+    assert result.method == "link"
+    assert state.renew_posts == []
+    rows = [wu.split("loansTable:")[1].split(":")[0] for wu in state.renew_gets]
+    assert rows == ["1", "2", "3", "5"]
 
     renewed = {item["record_id"]: item for item in result.renewed}
     assert set(renewed) == {"id-abc", "id-schnee", "id-ueber"}
@@ -143,13 +140,14 @@ async def test_renew_due():
     assert renewed["id-abc"]["last_renewal_used"] is False
     assert [item["record_id"] for item in result.failed] == ["id-vorm"]
     assert [item["record_id"] for item in result.not_renewable] == ["id-reise"]
-    assert result.portal_message.startswith("Folgende (3)")
+    assert "Folgende (1) Medien wurden verlängert" in result.portal_message
+    assert "Vorgemerkt: Vorgemerkt" in result.portal_message
     # Mama Muh (due in 4 days) and Hugo stay untouched.
     assert state.loans[6].due == d(4) and state.loans[0].due == d(11)
 
 
-async def test_renew_with_plain_submit_button():
-    state = PortalState(sample_loans(), ajax_renew=False)
+async def test_renew_by_form_without_row_links():
+    state = PortalState(sample_loans(), row_links=False)
     server, session, client = await _client(state)
     try:
         result = await client.async_renew_due(TODAY, 3)
@@ -157,8 +155,33 @@ async def test_renew_with_plain_submit_button():
         await session.close()
         await server.close()
     assert result.method == "form"
-    assert ("renewLoansSubmit", "Entleihungen verlängern") in state.renew_posts[0]
+    post = state.renew_posts[0]
+    sent = sorted(v for k, v in post if k == "loansCheckboxGroup")
+    assert sent == ["check1", "check2", "check3", "check5"]
+    assert ("renewLoansSubmit", "Entleihungen verlängern") in post
+    assert not any(k == "loansCheckboxGroup:selectAll" for k, _ in post)
+    assert ("loansSortBySelect", "RENEWAL") in post
     assert {item["record_id"] for item in result.renewed} == {"id-abc", "id-schnee", "id-ueber"}
+    assert result.portal_message.startswith("Folgende (3)")
+
+
+def test_row_renew_url():
+    loans = api.parse_loans(overview_html(PortalState(sample_loans())))
+    by_id = {loan.record_id: loan for loan in loans}
+    url = by_id["id-abc"].renew_url
+    assert url.startswith("/protected/my-account/overview?p_p_id=loansWicket_WAR_arenaportlet&p_p_lifecycle=1&")
+    assert "&amp;" not in url
+    assert by_id["id-reise"].renew_url is None  # button disabled
+    assert "renew_url" not in by_id["id-abc"].as_dict()
+
+
+def test_disabled_submitter_is_sent():
+    form = api.BeautifulSoup(
+        '<form><input type="submit" name="go" value="Los" disabled="disabled">'
+        '<input type="text" name="t" value="x" disabled="disabled"></form>',
+        "html.parser",
+    ).form
+    assert api.serialize_form(form, submitter="go") == [("go", "Los")]
 
 
 async def test_failed_renew_keeps_debug_pages(caplog):
@@ -173,36 +196,7 @@ async def test_failed_renew_keeps_debug_pages(caplog):
     assert set(result.debug_pages) == {"overview", "renew_response", "overview_after"}
     assert "debug_pages" not in result.as_dict()
     assert "Verlängerung ohne Wirkung für Vorgemerkt" in caplog.text
-
-
-def test_find_ajax_submit():
-    html = overview_html(PortalState(sample_loans()))
-    soup = api.BeautifulSoup(html, "html.parser")
-    button = soup.find("input", attrs={"name": "renewLoansSubmit"})
-    found = api.find_ajax_submit(html, button)
-    assert found["submitter"] == "renewLoansSubmit"
-    assert found["url"].startswith("/protected/my-account/overview?p_p_id=loansWicket&p_p_lifecycle=2")
-    assert "wicket/page?" in found["url"]
-
-    no_script = overview_html(PortalState(sample_loans(), ajax_renew=False))
-    button = api.BeautifulSoup(no_script, "html.parser").find("input", attrs={"name": "renewLoansSubmit"})
-    assert api.find_ajax_submit(no_script, button) is None
-
-    legacy = ('<input type="submit" name="renewLoansSubmit" onclick="var wcall=wicketSubmitFormById('
-              "'f1', '?wicket:interface=:3:renew::IActivePageBehaviorListener:0:&amp;x=1', "
-              "'renewLoansSubmit', null, null);return false;\">")
-    button = api.BeautifulSoup(legacy, "html.parser").find("input")
-    assert api.find_ajax_submit(legacy, button)["url"].endswith(":0:&x=1")
-
-
-def test_ajax_response_parsing():
-    xml = ('<ajax-response><component id="a"><![CDATA[<ul class="feedbackPanel">'
-           '<li class="feedbackPanelERROR"><span>Konto gesperrt</span></li></ul>'
-           '<p>Alle (2) Medien wurden verlängert</p>]]></component></ajax-response>')
-    assert api.parse_renew_message(xml)[0] == 2
-    assert api.extract_feedback(xml) == ["Konto gesperrt"]
-    assert api.ajax_redirect(xml) is None
-    assert api.ajax_redirect("<ajax-response><redirect><![CDATA[/x?y=1]]></redirect></ajax-response>") == "/x?y=1"
+    assert "window.location.href" in caplog.text  # the row's button is in the diagnosis
 
 
 async def test_nothing_due_sends_nothing():
@@ -257,7 +251,7 @@ async def test_transient_429_is_retried():
         await server.close()
     assert state.login_posts == 3
     assert {item["record_id"] for item in result.renewed} == {"id-abc", "id-schnee", "id-ueber"}
-    assert len(state.renew_posts) == 1
+    assert len(state.renew_gets) == 4
 
 
 async def test_gives_up_after_retries():
@@ -272,7 +266,7 @@ async def test_gives_up_after_retries():
         await session.close()
         await server.close()
     assert state.login_posts == 3
-    assert state.renew_posts == []
+    assert state.renew_posts == [] and state.renew_gets == []
 
 
 async def test_pauses_between_requests(monkeypatch):
@@ -291,8 +285,9 @@ async def test_pauses_between_requests(monkeypatch):
         monkeypatch.undo()
         await session.close()
         await server.close()
-    # before login, before sending the login form, after login, before renew, before verify
-    assert len(waits) == 5
+    # before login, before sending the login form, after login, before each
+    # of the 4 row clicks, before verify
+    assert len(waits) == 8
     assert 5 <= waits[1] <= 10
-    assert 3 <= waits[3] <= 6
+    assert all(3 <= w <= 6 for w in waits[3:7])
     assert all(w >= 2 for w in waits)

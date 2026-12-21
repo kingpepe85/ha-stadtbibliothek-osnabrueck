@@ -31,9 +31,11 @@ class PortalState:
     login_posts: int = 0
     max_logins: int | None = None  # more login POSTs than this get HTTP 429
     flaky_logins: int = 0  # the next N login POSTs get HTTP 429, later ones work
-    # Like the real portal: the renew button is a Wicket AjaxButton, a plain
-    # form POST with its name does nothing. False: a plain submit button.
-    ajax_renew: bool = True
+    # Like the real portal: every row has its own "Verlängern" link and the
+    # form's renew button is shipped disabled. False: no row links, and an
+    # enabled renew button.
+    row_links: bool = True
+    renew_gets: list[str] = field(default_factory=list)
 
 
 HEADER_IN = '<header><a href="/logout">Abmelden</a></header>'
@@ -50,21 +52,24 @@ LOGIN_FORM = """
 """
 
 
-AJAX_SCRIPT = """<script type="text/javascript">
-/*<![CDATA[*/
-Wicket.Event.add(window, "domready", function(event) {
-Wicket.Ajax.ajax({"f":"id__loansWicket__WAR__arenaportlet____1be","u":"\\/protected\\/my-account\\/overview?p_p_id=loansWicket&p_p_lifecycle=2&_loansWicket__wu=.\\/wicket\\/page?{v}-1.IBehaviorListener.0-renewLoansSubmit&p_auth=xyz","e":"click","c":"id__loansWicket__WAR__arenaportlet____2b","sc":"renewLoansSubmit","m":"POST","pre":[function(attrs){return true;}]});;
-Wicket.Ajax.ajax({"u":"\\/protected\\/my-account\\/overview?p_p_lifecycle=2&print=1","e":"click","c":"idPrint"});;
-});
-/*]]>*/
-</script>"""
+def renew_button(i: int, loan: FakeLoan, state: PortalState | None) -> str:
+    if state is None or not state.row_links:
+        return '<input type="submit" value="Verlängern">'
+    if loan.left <= 0 or loan.renewed_today:
+        return '<input type="button" disabled="disabled" value="Verlängern">'
+    url = (f"/protected/my-account/overview?p_p_id=loansWicket_WAR_arenaportlet&amp;p_p_lifecycle=1"
+           f"&amp;_loansWicket_WAR_arenaportlet__wu=%2FloansWicket%2F%3Fwicket%3Ainterface%3D"
+           f"{state.version}%3AloansTable%3A{i}%3ArenewLink%3A%3AILinkListener%3A%3A&amp;p_auth=xyz")
+    return ('<input type="button" value="Verlängern" onclick="var win = this.ownerDocument.defaultView '
+            "|| this.ownerDocument.parentWindow; if (win == window) { window.location.href='"
+            f"{url}'; }};return false\">")
 
 
 def fmt(d: date) -> str:
     return d.strftime("%d.%m.%y")
 
 
-def row(i: int, loan: FakeLoan) -> str:
+def row(i: int, loan: FakeLoan, state: PortalState | None = None) -> str:
     renewable = loan.left > 0 and not loan.renewed_today
     if loan.renewed_today:
         status = ('<span class="arena-alert">Nicht verlängerbar</span>'
@@ -88,20 +93,20 @@ def row(i: int, loan: FakeLoan) -> str:
     <span class="arena-value">Stadtbibliothek am Markt (21.11.26)</span></div></div>
   </td>
   <td class="arena-renewal-date"><span class="arena-renewal-date-value">{fmt(loan.due)}</span></td>
-  <td class="arena-renewal-status">{status}<input type="submit" value="Verlängern"></td>
+  <td class="arena-renewal-status">{status}{renew_button(i, loan, state)}</td>
 </tr>"""
 
 
 def overview_html(state: PortalState) -> str:
     n = len(state.loans)
     shown = n - 1 if state.hide_pager_total and n else n
-    rows = "".join(row(i, loan) for i, loan in enumerate(state.loans))
-    script = AJAX_SCRIPT.replace("{v}", str(state.version)) if state.ajax_renew else ""
+    rows = "".join(row(i, loan, state) for i, loan in enumerate(state.loans))
+    disabled = ' disabled="disabled"' if state.row_links else ""
     return f"""<html><body>{HEADER_IN}
 <form method="post" action="/protected/my-account/overview?p_p_id=loansWicket&amp;p_p_lifecycle=1&amp;_loansWicket__wu=./wicket/page?{state.version}&amp;p_auth=xyz">
   <input type="hidden" name="id__loansWicket__WAR__arenaportlet____1be_hf_0" value="">
   <select name="loansSortBySelect"><option value="RENEWAL" selected="selected">Status</option><option value="DATE">Datum</option></select>
-  <input type="submit" name="renewLoansSubmit" id="id__loansWicket__WAR__arenaportlet____2b" value="Entleihungen verlängern">
+  <input type="submit" name="renewLoansSubmit" id="id__loansWicket__WAR__arenaportlet____d0"{disabled} value="Entleihungen verlängern">
   <input type="button" value="Drucken">
   <span class="arena-new-paging-current">1-{shown} Medien von {n}</span>
   <table class="table arena-renewal-table">
@@ -110,7 +115,7 @@ def overview_html(state: PortalState) -> str:
     <tbody>{rows}</tbody>
   </table>
   <select name="viewResultPerItem"><option value="0" selected="selected">Alle</option></select>
-</form>{script}</body></html>"""
+</form></body></html>"""
 
 
 def make_app(state: PortalState) -> web.Application:
@@ -148,8 +153,26 @@ def make_app(state: PortalState) -> web.Application:
         if not logged_in(request):
             return web.Response(text=f"<html><body>{HEADER_OUT}{LOGIN_FORM.format(v=0)}</body></html>",
                                 content_type="text/html")
+        message = ""
+        wu = request.query.get("_loansWicket_WAR_arenaportlet__wu")
+        if wu:
+            state.renew_gets.append(wu)
+            # wicket:interface=<version>:loansTable:<row>:renewLink::ILinkListener::
+            version, _, index = wu.split("=", 1)[1].split(":")[:3]
+            if request.query.get("p_auth") != "xyz":
+                raise web.HTTPForbidden()
+            if int(version) == state.version:  # older page versions have expired
+                loan = state.loans[int(index)]
+                if loan.left > 0 and not loan.reserved and not loan.renewed_today:
+                    loan.due = date.today() + timedelta(days=24)
+                    loan.left -= 1
+                    loan.renewed_today = True
+                    message = "<div>Folgende (1) Medien wurden verlängert.</div>"
+                else:
+                    message = f'<ul class="feedbackPanel"><li class="feedbackPanelERROR">{loan.title}: Vorgemerkt</li></ul>'
         state.version += 1
-        return web.Response(text=overview_html(state), content_type="text/html")
+        html = overview_html(state).replace("<form", message + "<form", 1)
+        return web.Response(text=html, content_type="text/html")
 
     async def overview_post(request: web.Request) -> web.Response:
         if not logged_in(request) or request.query.get("p_auth") != "xyz":
@@ -157,13 +180,6 @@ def make_app(state: PortalState) -> web.Application:
         data = await request.post()
         state.renew_posts.append(list(data.items()))
         if "renewLoansSubmit" not in data:
-            raise web.HTTPBadRequest()
-        is_ajax = request.query.get("p_p_lifecycle") == "2"
-        if state.ajax_renew and not is_ajax:
-            # The AjaxButton ignores a plain submit: same page, nothing renewed.
-            state.version += 1
-            return web.Response(text=overview_html(state), content_type="text/html")
-        if is_ajax and request.headers.get("Wicket-Ajax") != "true":
             raise web.HTTPBadRequest()
         picked = {int(v[5:]) for k, v in data.items() if k == "loansCheckboxGroup"}
         renewed = []
@@ -182,10 +198,6 @@ def make_app(state: PortalState) -> web.Application:
         panel = (f'<div><ul class="feedbackPanel">{feedback}</ul>'
                  f"<div>Folgende ({len(renewed)}) Medien wurden verlängert. "
                  "Hier klicken, um nach unten zu scrollen.</div></div>")
-        if is_ajax:
-            body = ('<?xml version="1.0" encoding="UTF-8"?><ajax-response>'
-                    f'<component id="renewPanel"><![CDATA[{panel}]]></component></ajax-response>')
-            return web.Response(text=body, content_type="text/xml")
         body = f"<html><body>{HEADER_IN}{panel}</body></html>"
         return web.Response(text=body, content_type="text/html")
 
