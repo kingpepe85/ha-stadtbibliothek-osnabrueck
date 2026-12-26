@@ -91,6 +91,8 @@ Formular-URLs enthalten eine Wicket-Seitenversion und einen Token. Sie werden de
 
 Zwischen den Seitenaufrufen macht die Integration Pausen wie ein Mensch: 2 bis 4 Sekunden zwischen Seiten, 5 bis 10 Sekunden vor dem Absenden des Logins und 3 bis 6 Sekunden vor dem Verlängern. Kurze Aussetzer des Portals (429, 5xx) beim Lesen und Login werden bis zu dreimal wiederholt; die Verlängerung selbst wird nie wiederholt.
 
+Lehnt das Portal eine Anmeldung ab, ohne Ausweisnummer oder Passwort als Grund zu nennen, versucht es die Integration nach 30 Minuten erneut. Erst nach drei Ablehnungen in Folge fragt Home Assistant nach dem Passwort.
+
 ## Grenzen
 
 - Ändert die Bibliothek das Portal, kann die Integration ausfallen. Sie meldet dann einen Fehler, statt etwas Falsches zu tun.

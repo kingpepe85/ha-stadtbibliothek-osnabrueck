@@ -25,6 +25,9 @@ from .const import CONF_LEAD_DAYS, DEFAULT_LEAD_DAYS, DOMAIN, EVENT_RENEWED, UPD
 _LOGGER = logging.getLogger(__name__)
 
 RETRY_AFTER_ERROR = 30 * 60
+# The portal sometimes refuses a login although the password is right. Only
+# this many refusals in a row count as a wrong password.
+MAX_LOGIN_FAILURES = 3
 DEBUG_DIR = "stadtbibliothek_osnabrueck_debug"
 
 type LibraryConfigEntry = ConfigEntry[LibraryCoordinator]
@@ -58,15 +61,36 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
     def lead_days(self) -> int:
         return int(self.config_entry.options.get(CONF_LEAD_DAYS, DEFAULT_LEAD_DAYS))
 
+    # Kept outside the coordinator: every setup retry creates a new one.
+    @property
+    def _login_failures(self) -> dict[str, int]:
+        return self.hass.data.setdefault(DOMAIN, {})
+
+    def _needs_reauth(self, err: LibraryAuthError) -> bool:
+        """Count a refused login; True once the password must be wrong."""
+        entry_id = self.config_entry.entry_id
+        failures = self._login_failures.get(entry_id, 0) + 1
+        if err.credentials_rejected or failures >= MAX_LOGIN_FAILURES:
+            self._login_failures.pop(entry_id, None)
+            return True
+        self._login_failures[entry_id] = failures
+        return False
+
+    def _login_ok(self) -> None:
+        self._login_failures.pop(self.config_entry.entry_id, None)
+
     async def _async_update_data(self) -> LibraryData:
         try:
             loans = await self.client.async_get_loans()
         except LibraryAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
+            if self._needs_reauth(err):
+                raise ConfigEntryAuthFailed(str(err)) from err
+            raise UpdateFailed(str(err), retry_after=RETRY_AFTER_ERROR) from err
         except LibraryRateLimitError as err:
             raise UpdateFailed(str(err), retry_after=err.retry_after) from err
         except LibraryError as err:
             raise UpdateFailed(str(err), retry_after=RETRY_AFTER_ERROR) from err
+        self._login_ok()
         return LibraryData(loans=loans)
 
     async def async_renew_due(self, lead_days: int | None = None) -> RenewResult:
@@ -74,9 +98,11 @@ class LibraryCoordinator(DataUpdateCoordinator[LibraryData]):
         days = self.lead_days if lead_days is None else lead_days
         try:
             result = await self.client.async_renew_due(dt_util.now().date(), days)
-        except LibraryAuthError:
-            self.config_entry.async_start_reauth(self.hass)
+        except LibraryAuthError as err:
+            if self._needs_reauth(err):
+                self.config_entry.async_start_reauth(self.hass)
             raise
+        self._login_ok()
         if result.failed and result.debug_pages:
             await self._async_save_debug_pages(result.debug_pages)
         self.last_renew = result

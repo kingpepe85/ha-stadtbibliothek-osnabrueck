@@ -31,6 +31,8 @@ class PortalState:
     login_posts: int = 0
     max_logins: int | None = None  # more login POSTs than this get HTTP 429
     flaky_logins: int = 0  # the next N login POSTs get HTTP 429, later ones work
+    ignored_logins: int = 0  # the next N logins are refused without a reason
+    login_message: str = ""  # shown when card number or password are wrong
     # Like the real portal: every row has its own "Verlängern" link and the
     # form's renew button is shipped disabled. False: no row links, and an
     # enabled renew button.
@@ -140,6 +142,9 @@ def make_app(state: PortalState) -> web.Application:
         if state.flaky_logins > 0:
             state.flaky_logins -= 1
             raise web.HTTPTooManyRequests()
+        if state.ignored_logins > 0:
+            state.ignored_logins -= 1
+            raise web.HTTPFound("/startseite")
         data = await request.post()
         sid = request.cookies.get("JSESSIONID")
         if (data.get("openTextUsernameContainer:openTextUsername") == CARD
@@ -147,6 +152,10 @@ def make_app(state: PortalState) -> web.Application:
                 and "id__patronLogin__WAR__arenaportlet____3_hf_0" in data
                 and request.query.get("p_auth") == "abc"):
             state.sessions.add(sid)
+        elif state.login_message:
+            panel = f'<ul class="feedbackPanel"><li>{state.login_message}</li></ul>'
+            return web.Response(text=f"<html><body>{HEADER_OUT}{panel}</body></html>",
+                                content_type="text/html")
         raise web.HTTPFound("/startseite")
 
     async def overview(request: web.Request) -> web.Response:

@@ -38,6 +38,9 @@ _RENEWALS_LEFT_RE = re.compile(r"Verbleibende Verlängerungen\s*(\d+)")
 _PAGER_RE = re.compile(r"(\d+)\s*-\s*(\d+)\s+Medien von\s+(\d+)")
 _RENEWED_COUNT_RE = re.compile(r"Folgende\s*\((\d+)\)\s*Medien wurden verlängert")
 _ALL_RENEWED_RE = re.compile(r"Alle\s*\((\d+)\)\s*Medien wurden verlängert")
+# "Das Passwort ist falsch", "Ungültige Ausweisnummer" and the like.
+_CREDENTIALS_RE = re.compile(r"passwor|kennwort|ausweis|benutzer", re.IGNORECASE)
+_REJECTED_RE = re.compile(r"falsch|ungültig|inkorrekt|nicht korrekt", re.IGNORECASE)
 # Wicket 1.4 renders a Link on an <input> as an onclick that sets the location.
 _LOCATION_RE = re.compile(r"location\.href\s*=\s*'([^']+)'")
 
@@ -54,7 +57,15 @@ class LibraryError(Exception):
 
 
 class LibraryAuthError(LibraryError):
-    """Login failed (wrong card number or password)."""
+    """The portal did not log us in.
+
+    credentials_rejected is True only when the portal names the card number
+    or password as the reason. Otherwise it may just be a short outage.
+    """
+
+    def __init__(self, message: str, credentials_rejected: bool = False) -> None:
+        super().__init__(message)
+        self.credentials_rejected = credentials_rejected
 
 
 class LibraryConnectionError(LibraryError):
@@ -383,6 +394,11 @@ def extract_feedback(html: str) -> list[str]:
     return messages[:10]
 
 
+def credentials_rejected(messages: list[str]) -> bool:
+    """Whether the portal says that card number or password are wrong."""
+    return any(_CREDENTIALS_RE.search(m) and _REJECTED_RE.search(m) for m in messages)
+
+
 def parse_renew_message(html: str) -> tuple[int | None, str | None]:
     """Read 'Folgende (N) Medien wurden verlängert' from the result page."""
     text = _text(BeautifulSoup(html, "html.parser"))
@@ -514,12 +530,16 @@ class LibraryClient:
         )
         action = urljoin(url, form.get("action") or url)
         await self._pause(self.pause_login)
-        await self._request("POST", action, data=data)
+        response_html, _ = await self._request("POST", action, data=data)
 
         await self._pause(self.pause_page)
         overview, _ = await self._request("GET", self._base_url + OVERVIEW_PATH)
         if not is_logged_in(overview):
-            raise LibraryAuthError("Anmeldung fehlgeschlagen")
+            messages = extract_feedback(response_html)
+            detail = f": {' | '.join(messages)}" if messages else " (ohne Meldung des Portals)"
+            raise LibraryAuthError(
+                f"Anmeldung fehlgeschlagen{detail}", credentials_rejected(messages)
+            )
         return overview
 
     async def _overview(self) -> str:

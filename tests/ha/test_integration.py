@@ -18,6 +18,9 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from fake_portal import CARD, PASSWORD, FakeLoan, PortalState, make_app  # noqa: E402
@@ -134,3 +137,74 @@ async def test_failed_renew_saves_debug_pages(hass: HomeAssistant, portal) -> No
     names = sorted(p.name.split("_", 1)[1] for p in folder.glob("*.html"))
     assert names == ["overview.html", "overview_after.html", "renew_response.html"]
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def _reauth_flows(hass: HomeAssistant) -> list:
+    return [
+        flow
+        for flow in hass.config_entries.flow.async_progress_by_handler(DOMAIN)
+        if flow["context"]["source"] == config_entries.SOURCE_REAUTH
+    ]
+
+
+async def _refused_refresh(hass: HomeAssistant, portal, coordinator) -> None:
+    portal.sessions.clear()
+    portal.ignored_logins = 1
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+
+async def test_single_refused_login_recovers(hass: HomeAssistant, portal) -> None:
+    entry = await _setup(hass)
+    coordinator = entry.runtime_data
+    # Never three in a row: each success starts the count again.
+    for _ in range(2):
+        for _ in range(2):
+            await _refused_refresh(hass, portal, coordinator)
+            assert coordinator.last_update_success is False
+            assert not _reauth_flows(hass)
+        # The next poll is scheduled, half an hour ahead.
+        async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+        await hass.async_block_till_done(wait_background_tasks=True)
+        assert coordinator.last_update_success is True
+    assert not _reauth_flows(hass)
+
+
+async def test_three_refused_logins_ask_for_password(hass: HomeAssistant, portal) -> None:
+    entry = await _setup(hass)
+    for expected in (0, 0, 1):
+        await _refused_refresh(hass, portal, entry.runtime_data)
+        assert len(_reauth_flows(hass)) == expected
+
+
+async def test_named_wrong_password_asks_at_once(hass: HomeAssistant, portal) -> None:
+    entry = await _setup(hass)
+    portal.sessions.clear()
+    portal.login_message = "Das eingegebene Passwort ist falsch."
+    entry.runtime_data.client._password = "falsch"
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert len(_reauth_flows(hass)) == 1
+
+
+async def test_refused_logins_count_across_setup_retries(hass: HomeAssistant, portal) -> None:
+    entry = await _setup(hass)
+    portal.ignored_logins = 3
+    for expected in (0, 0, 1):
+        await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert len(_reauth_flows(hass)) == expected
+    assert entry.state is config_entries.ConfigEntryState.SETUP_ERROR
+
+
+async def test_refused_login_while_renewing(hass: HomeAssistant, portal) -> None:
+    await _setup(hass)
+    for expected in (0, 0, 1):
+        portal.sessions.clear()
+        portal.ignored_logins = 1
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                DOMAIN, "renew_due", {}, blocking=True, return_response=True
+            )
+        await hass.async_block_till_done()
+        assert len(_reauth_flows(hass)) == expected
