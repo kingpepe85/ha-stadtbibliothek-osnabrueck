@@ -298,3 +298,24 @@ async def test_pauses_between_requests(monkeypatch):
     assert 5 <= waits[1] <= 10
     assert all(3 <= w <= 6 for w in waits[3:7])
     assert all(w >= 2 for w in waits)
+
+
+@pytest.mark.parametrize(
+    ("message", "rejected"),
+    [
+        ("", False),
+        ("Es ist ein Fehler aufgetreten", False),
+        ("Das eingegebene Passwort ist falsch.", True),
+    ],
+)
+async def test_refused_login_reason(message, rejected):
+    state = PortalState(sample_loans(), login_message=message)
+    server, session, client = await _client(state, password="falsch")
+    try:
+        with pytest.raises(api.LibraryAuthError) as err:
+            await client.async_get_loans()
+        assert err.value.credentials_rejected is rejected
+        assert message in str(err.value)
+    finally:
+        await session.close()
+        await server.close()
