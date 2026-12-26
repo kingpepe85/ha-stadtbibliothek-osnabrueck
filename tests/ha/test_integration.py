@@ -1,7 +1,7 @@
 """Home Assistant tests: config flow, entities, button and service.
 
 Run with pytest-homeassistant-custom-component:
-    pytest tests/ha -p pytest_homeassistant_custom_component
+    python -m pytest tests/ha
 """
 
 from __future__ import annotations

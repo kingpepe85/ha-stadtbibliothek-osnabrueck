@@ -28,5 +28,8 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -r requirements_test.txt
-      - run: pytest tests/test_api.py
-      - run: pytest tests/ha -p pytest_homeassistant_custom_component -o asyncio_mode=auto
+      # The Home Assistant plugin blocks sockets, but these tests talk to a
+      # fake portal on localhost and need no Home Assistant.
+      - run: python -m pytest tests/test_api.py -p no:homeassistant -p no:socket
+      # "python -m" puts the repository on the path, for custom_components.
+      - run: python -m pytest tests/ha
